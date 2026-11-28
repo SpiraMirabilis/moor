@@ -92,6 +92,34 @@ mod tests {
     }
 
     #[test]
+    fn test_sqlite_builtins_have_docs() {
+        for name in [
+            "sqlite_open",
+            "sqlite_close",
+            "sqlite_handles",
+            "sqlite_info",
+            "sqlite_status",
+            "sqlite_query",
+            "sqlite_execute",
+            "sqlite_prepare",
+            "sqlite_next_row",
+            "sqlite_column_names",
+            "sqlite_finalize",
+            "sqlite_delete",
+            "sqlite_last_insert_row_id",
+            "sqlite_limit",
+            "sqlite_interrupt",
+        ] {
+            let docs = BUILTIN_DOCS.get(name);
+            assert!(docs.is_some(), "{name} builtin should have documentation");
+            assert!(
+                docs.unwrap()[0].contains(name),
+                "{name}: first doc line should carry the signature"
+            );
+        }
+    }
+
+    #[test]
     fn test_nonexistent_builtin() {
         let docs = BUILTIN_DOCS.get("this_builtin_does_not_exist");
         assert!(docs.is_none(), "Non-existent builtin should return None");

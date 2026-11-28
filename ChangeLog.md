@@ -16,6 +16,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- SQLite client built-in functions ported from ToastStunt (`sqlite_open`, `sqlite_close`,
+  `sqlite_handles`, `sqlite_info`, `sqlite_status`, `sqlite_query`, `sqlite_execute`,
+  `sqlite_prepare`, `sqlite_next_row`, `sqlite_column_names`, `sqlite_finalize`, `sqlite_delete`,
+  `sqlite_last_insert_row_id`, `sqlite_limit`, and `sqlite_interrupt`), backed by bundled `rusqlite`
+  with sandboxed path resolution under `runtime.sqlite_dir` (`--sqlite-dir`, default
+  `<data_dir>/sqlite`), `ATTACH`/`DETACH`/`VACUUM INTO` authorizer denial, own-database protection,
+  `REGEXP` support, and per-job progress-handler cancellation on task kill. Off by default; enable
+  with `runtime.enable_sqlite: true` or `--enable-sqlite` (compiled via the optional `sqlite` Cargo
+  feature, enabled by default in `moor` and `moor-daemon`).
 - Pure-Rust MySQL/MariaDB client built-in functions ported from ToastStunt (`mysql_connect`,
   `mysql_query`, `mysql_execute`, `mysql_next_row`, `mysql_field_names`, `mysql_set_options`,
   `mysql_status`, `mysql_ping`, `mysql_close`, `mysql_connections`, and `mysql_escape_string`),

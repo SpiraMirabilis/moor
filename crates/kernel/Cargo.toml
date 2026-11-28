@@ -15,6 +15,7 @@ description = "The actual implementation of most of the moor system; virtual mac
 [features]
 default = []
 mysql = ["dep:mysql"]
+sqlite = ["dep:rusqlite"]
 
 [dev-dependencies]
 mimalloc.workspace = true
@@ -134,6 +135,7 @@ tracing.workspace = true
 # Utilities & Helpers
 mysql = { workspace = true, optional = true }
 rand.workspace = true
+rusqlite = { workspace = true, features = ["functions", "hooks", "limits"], optional = true }
 semver.workspace = true
 strum.workspace = true
 uuid.workspace = true

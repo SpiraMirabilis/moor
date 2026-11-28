@@ -75,6 +75,7 @@ pub mod mysql;
 pub(crate) mod registry;
 pub mod schedule_q;
 pub(crate) mod scheduler_client;
+pub mod sqlite;
 pub(crate) mod storage_compaction;
 pub(crate) mod task;
 pub(crate) mod task_control;

@@ -277,6 +277,11 @@ pub(crate) fn wake_condition_to_flatbuffer(
                 "MySQL wake condition should not be serialized".to_string(),
             ));
         }
+        KernelWakeCondition::Sqlite { .. } => {
+            return Err(TaskConversionError::EncodingError(
+                "SQLite wake condition should not be serialized".to_string(),
+            ));
+        }
     };
 
     Ok(WakeCondition { condition })

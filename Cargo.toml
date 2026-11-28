@@ -137,6 +137,7 @@ yaml_serde = "0.10"
 # Database & Persistence
 fjall = "3.1"
 mysql = { version = "28.0", default-features = false, features = ["minimal-rust", "client_ed25519"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 
 # Networking & Communication
 axum = { version = "0.8", features = ["ws"] }

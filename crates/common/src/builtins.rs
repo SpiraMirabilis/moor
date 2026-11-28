@@ -91,7 +91,7 @@ fn mk_reserved_builtin() -> Builtin {
 // Builtin IDs are embedded in compiled programs and persisted in the database, so reordering
 // breaks existing binaries and forces a full recompile/import.
 const BUILTIN_GROUP_SIZE: usize = 256;
-pub const BUILTIN_ID_SPACE: usize = BUILTIN_GROUP_SIZE * 17;
+pub const BUILTIN_ID_SPACE: usize = BUILTIN_GROUP_SIZE * 18;
 
 fn pad_group(builtins: &mut Vec<Builtin>, start_len: usize, label: &str) {
     let used = builtins.len() - start_len;
@@ -1562,6 +1562,70 @@ fn mk_builtin_table() -> Vec<Builtin> {
     // IMPORTANT: ALWAYS APPEND NEW BUILTINS ABOVE THIS LINE
     pad_group(&mut builtins, start, "mysql");
 
+    // SQLite client builtins (crates/kernel/src/vm/builtins/bf_sqlite.rs).
+    let start = builtins.len();
+    builtins.extend([
+        mk_builtin(
+            "sqlite_open",
+            Q(1),
+            Q(3),
+            vec![Typed(TYPE_STR), Typed(TYPE_INT), Typed(TYPE_STR)],
+            true,
+        ),
+        mk_builtin("sqlite_close", Q(1), Q(1), vec![Typed(TYPE_INT)], true),
+        mk_builtin("sqlite_handles", Q(0), Q(0), vec![], true),
+        mk_builtin("sqlite_info", Q(1), Q(1), vec![Typed(TYPE_INT)], true),
+        mk_builtin("sqlite_status", Q(1), Q(1), vec![Typed(TYPE_INT)], true),
+        mk_builtin(
+            "sqlite_query",
+            Q(2),
+            Q(3),
+            vec![Typed(TYPE_INT), Typed(TYPE_STR), Any],
+            true,
+        ),
+        mk_builtin(
+            "sqlite_execute",
+            Q(3),
+            Q(3),
+            vec![Typed(TYPE_INT), Typed(TYPE_STR), Any],
+            true,
+        ),
+        mk_builtin(
+            "sqlite_prepare",
+            Q(2),
+            Q(3),
+            vec![Typed(TYPE_INT), Typed(TYPE_STR), Any],
+            true,
+        ),
+        mk_builtin("sqlite_next_row", Q(1), Q(1), vec![Typed(TYPE_INT)], true),
+        mk_builtin(
+            "sqlite_column_names",
+            Q(1),
+            Q(1),
+            vec![Typed(TYPE_INT)],
+            true,
+        ),
+        mk_builtin("sqlite_finalize", Q(1), Q(1), vec![Typed(TYPE_INT)], true),
+        mk_builtin("sqlite_delete", Q(1), Q(1), vec![Typed(TYPE_STR)], true),
+        mk_builtin(
+            "sqlite_last_insert_row_id",
+            Q(1),
+            Q(1),
+            vec![Typed(TYPE_INT)],
+            true,
+        ),
+        mk_builtin(
+            "sqlite_limit",
+            Q(3),
+            Q(3),
+            vec![Typed(TYPE_INT), Any, Typed(TYPE_INT)],
+            true,
+        ),
+        mk_builtin("sqlite_interrupt", Q(1), Q(1), vec![Typed(TYPE_INT)], true),
+    ]);
+    // IMPORTANT: ALWAYS APPEND NEW BUILTINS ABOVE THIS LINE
+    pad_group(&mut builtins, start, "sqlite");
+
     assert_eq!(builtins.len(), BUILTIN_ID_SPACE);
     builtins
 }
@@ -1817,5 +1881,29 @@ mod tests {
         let close_desc = BUILTINS.description_for(close_id).unwrap();
         assert!(matches!(close_desc.min_args, ArgCount::Q(1)));
         assert!(matches!(close_desc.max_args, ArgCount::Q(2)));
+    }
+
+    #[test]
+    fn sqlite_builtins_are_registered_in_group_18() {
+        let names = [
+            "sqlite_open",
+            "sqlite_close",
+            "sqlite_handles",
+            "sqlite_info",
+            "sqlite_status",
+            "sqlite_query",
+            "sqlite_execute",
+            "sqlite_prepare",
+            "sqlite_next_row",
+            "sqlite_column_names",
+            "sqlite_finalize",
+            "sqlite_delete",
+            "sqlite_last_insert_row_id",
+            "sqlite_limit",
+            "sqlite_interrupt",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(offset_for_builtin(name), 17 * super::BUILTIN_GROUP_SIZE + i);
+        }
     }
 }

@@ -256,6 +256,9 @@ impl TaskLifecycle {
     ) {
         let task_id = task.task.task_id;
         task.task.control.request_cancel();
+        if let WakeCondition::Sqlite { cancelled, .. } = &task.record.wake_condition {
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.task_q.remove_message_queue(task_id);
         self.task_q.suspended.enqueue_dependents_for(task_id);
         // A task waiting to retry a conflicting commit has not committed its attempt; any other

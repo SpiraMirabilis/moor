@@ -249,6 +249,17 @@ struct Args {
     #[arg(long, help = "Enable outbound MySQL/MariaDB client builtins")]
     enable_mysql: bool,
 
+    #[arg(long, help = "Enable SQLite client builtins")]
+    enable_sqlite: bool,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Directory for SQLite client databases (relative to data-dir if not absolute; default: <data-dir>/sqlite)",
+        value_hint = ValueHint::DirPath
+    )]
+    sqlite_dir: Option<PathBuf>,
+
     #[arg(long, value_name = "address", help = "Telnet listener bind address")]
     telnet_address: Option<String>,
 
@@ -672,6 +683,12 @@ fn apply_cli_overrides(args: &Args, config: &mut CombinedConfig) {
     }
     if args.enable_mysql {
         config.runtime.enable_mysql = true;
+    }
+    if args.enable_sqlite {
+        config.runtime.enable_sqlite = true;
+    }
+    if let Some(sqlite_dir) = args.sqlite_dir.as_ref() {
+        config.runtime.sqlite_dir = Some(sqlite_dir.clone());
     }
     if let Some(telnet_address) = args.telnet_address.as_ref() {
         config.services.telnet.address = telnet_address.clone();
