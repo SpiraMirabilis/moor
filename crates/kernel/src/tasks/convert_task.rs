@@ -272,6 +272,11 @@ pub(crate) fn wake_condition_to_flatbuffer(
                 "Storage compaction wake condition should not be serialized".to_string(),
             ));
         }
+        KernelWakeCondition::Mysql(_) => {
+            return Err(TaskConversionError::EncodingError(
+                "MySQL wake condition should not be serialized".to_string(),
+            ));
+        }
     };
 
     Ok(WakeCondition { condition })

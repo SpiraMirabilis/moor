@@ -396,6 +396,12 @@ pub struct RuntimeArgs {
         help = "Load a native verb library at startup; repeat for several. Native verbs are off unless a library is listed, and only wizards can bind verbs to its functions"
     )]
     pub native_libraries: Vec<std::path::PathBuf>,
+
+    #[arg(
+        long,
+        help = "Enable outbound MySQL/MariaDB client builtins (default: false)"
+    )]
+    pub enable_mysql: Option<bool>,
 }
 
 impl RuntimeArgs {
@@ -436,6 +442,9 @@ impl RuntimeArgs {
             if !config.native_libraries.contains(path) {
                 config.native_libraries.push(path.clone());
             }
+        }
+        if let Some(enable_mysql) = self.enable_mysql {
+            config.enable_mysql = enable_mysql;
         }
         Ok(())
     }

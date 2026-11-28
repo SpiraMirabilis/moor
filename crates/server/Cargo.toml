@@ -11,6 +11,10 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Single-process server binary for the MooR virtual machine."
 
+[features]
+default = ["mysql"]
+mysql = ["moor-kernel/mysql", "moor-daemon/mysql"]
+
 [package.metadata.deb]
 name = "moor"
 maintainer = "Ryan Daum, operating as Timbran Consulting <ryan.daum@gmail.com>"
@@ -50,7 +54,7 @@ path = "src/main.rs"
 [dependencies]
 moor-common = { path = "../common" }
 moor-curl-worker = { path = "../curl-worker" }
-moor-daemon = { path = "../daemon" }
+moor-daemon = { path = "../daemon", default-features = false }
 moor-db = { path = "../db" }
 moor-git-worker = { path = "../git-worker" }
 moor-kernel = { path = "../kernel" }

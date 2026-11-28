@@ -46,6 +46,7 @@ use crate::{
         DEFAULT_DB_COMMIT_QUEUE_WARN, DEFAULT_FG_SECONDS, DEFAULT_FG_TICKS,
         DEFAULT_MAX_STACK_DEPTH, DEFAULT_MAX_TASK_MAILBOX, DEFAULT_MAX_TASK_RETRIES, ServerOptions,
         maintenance::MaintenanceCoordinator,
+        mysql::MysqlManager,
         registry::{LiveTaskRegistry, SuspensionQ, TaskQ},
         schedule_q::ScheduleQ,
         tasks_db::TasksDb,
@@ -103,6 +104,9 @@ pub struct Scheduler {
 
     /// Owns mutually exclusive database maintenance across all request paths.
     pub(crate) maintenance_coordinator: MaintenanceCoordinator,
+
+    /// Owns open MySQL/MariaDB client connections and their worker threads.
+    pub(crate) mysql_manager: Arc<MysqlManager>,
 
     /// Current GC mark/callback thread, retained for shutdown and cycle-to-cycle joining.
     pub(crate) gc_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
@@ -195,6 +199,7 @@ impl Scheduler {
             builtin_registry,
             system_control,
             maintenance_coordinator: MaintenanceCoordinator::new(),
+            mysql_manager: Arc::new(MysqlManager::new()),
             gc_thread: Arc::new(Mutex::new(None)),
             worker_request_send,
             worker_response_recv: Arc::new(Mutex::new(worker_request_recv)),

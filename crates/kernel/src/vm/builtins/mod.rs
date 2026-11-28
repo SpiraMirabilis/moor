@@ -33,6 +33,7 @@ use crate::{
             bf_flyweights::register_bf_flyweights,
             bf_list_sets::register_bf_list_sets,
             bf_maps::register_bf_maps,
+            bf_mysql::register_bf_mysql,
             bf_num::register_bf_num,
             bf_objects::register_bf_objects,
             bf_properties::register_bf_properties,
@@ -59,6 +60,7 @@ mod bf_documents;
 mod bf_flyweights;
 mod bf_list_sets;
 mod bf_maps;
+mod bf_mysql;
 mod bf_num;
 mod bf_obj_load;
 mod bf_objects;
@@ -267,6 +269,7 @@ impl BuiltinRegistry {
         register_bf_documents(&mut builtins);
         register_bf_cryptography(&mut builtins);
         register_bf_algorithms(&mut builtins);
+        register_bf_mysql(&mut builtins);
 
         BuiltinRegistry {
             builtins: Arc::from(builtins),

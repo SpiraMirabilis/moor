@@ -20,6 +20,7 @@
 
 use crate::tasks::{
     checkpoint::{CheckpointJob, CheckpointTicket, prepare_checkpoint},
+    mysql::MysqlJob,
     registry::WakeCondition,
     scheduler::{ResumeAction, Scheduler, SchedulerState},
     storage_compaction::{
@@ -29,7 +30,7 @@ use crate::tasks::{
 };
 use moor_common::tasks::{AbortReason, Kept, SchedulerError, TaskId, TaskOutcome};
 use moor_db::DatabaseRelation;
-use moor_var::v_bool_int;
+use moor_var::{Error, Var, v_bool_int};
 use tracing::{debug, error};
 
 impl Scheduler {
@@ -199,5 +200,60 @@ impl Scheduler {
 
     pub(crate) fn checkpoint(&self) -> Result<(), SchedulerError> {
         self.begin_checkpoint().map(|_| ())
+    }
+
+    pub(crate) fn handle_mysql_task_completion(
+        &self,
+        task_id: TaskId,
+        job_id: u64,
+        outcome: Result<Var, Error>,
+    ) {
+        let mut lc = self.lifecycle.lock();
+        let waiting_for_job = lc.task_q.suspended.get(task_id).is_some_and(
+            |task| matches!(task.wake_condition, WakeCondition::Mysql(j) if j == job_id),
+        );
+        if !waiting_for_job {
+            debug!(task_id, job_id, "MySQL waiter no longer suspended");
+            return;
+        }
+
+        let Some(suspended) = lc.task_q.suspended.remove_task(task_id) else {
+            return;
+        };
+        if lc.state != SchedulerState::Running {
+            lc.task_q.suspended.enqueue_dependents_for(task_id);
+            lc.task_q.send_task_result_direct(
+                suspended.registration,
+                suspended.record.result_sender,
+                // The task committed when it suspended.
+                TaskOutcome::aborted(AbortReason::Cancelled, Kept::Yes),
+            );
+            return;
+        }
+
+        let resume_action = match outcome {
+            Ok(value) => ResumeAction::Return(value),
+            Err(error) => ResumeAction::Raise(error),
+        };
+        if let Err(error) = lc.wake_suspended_task(
+            suspended,
+            resume_action,
+            self,
+            self.database.as_ref(),
+            self.builtin_registry.clone(),
+            self.config.clone(),
+        ) {
+            error!(?error, task_id, job_id, "Could not resume MySQL waiter");
+        }
+    }
+
+    pub(crate) fn launch_mysql_job(&self, job: MysqlJob, waiting_task: TaskId) {
+        let callback_scheduler = self.clone();
+        self.mysql_manager.launch_job(
+            job,
+            Box::new(move |job_id, outcome| {
+                callback_scheduler.handle_mysql_task_completion(waiting_task, job_id, outcome);
+            }),
+        );
     }
 }

@@ -81,6 +81,10 @@ pub struct RuntimeConfig {
     /// listed; only these can be bound to verbs, and only by wizards.
     #[serde(default)]
     pub native_libraries: Vec<PathBuf>,
+    /// Enable outbound MySQL/MariaDB client builtins (`mysql_connect`, etc.).
+    /// Off by default; when disabled, `mysql_connect()` raises `E_PERM`.
+    #[serde(default)]
+    pub enable_mysql: bool,
 }
 
 /// Deadline used for captured verb calls when the configuration does not set one.

@@ -246,6 +246,9 @@ struct Args {
     #[arg(long, help = "Enable the embedded Git worker with isolated child jobs")]
     enable_git_worker: bool,
 
+    #[arg(long, help = "Enable outbound MySQL/MariaDB client builtins")]
+    enable_mysql: bool,
+
     #[arg(long, value_name = "address", help = "Telnet listener bind address")]
     telnet_address: Option<String>,
 
@@ -666,6 +669,9 @@ fn apply_cli_overrides(args: &Args, config: &mut CombinedConfig) {
     }
     if args.enable_git_worker {
         config.services.git_worker.enabled = true;
+    }
+    if args.enable_mysql {
+        config.runtime.enable_mysql = true;
     }
     if let Some(telnet_address) = args.telnet_address.as_ref() {
         config.services.telnet.address = telnet_address.clone();
