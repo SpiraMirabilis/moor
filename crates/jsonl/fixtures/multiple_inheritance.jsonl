@@ -1,0 +1,7 @@
+{"t":"header","format":"moo-jsonl","version":3,"source":{"server":"toaststunt","version":"2.7.0","dialect":"toaststunt"},"features":["color","multiple_inheritance","waif"],"max_object":4,"players":[{"obj":2}]}
+{"t":"object","id":{"obj":1},"name":"ParentA","flags":["read","fertile"],"owner":{"obj":2},"location":{"obj":-1},"parents":[],"last_move":null,"verbs":[],"properties":[{"name":"from_a","owner":{"obj":2},"perms":"rc","value":"a"}],"overrides":[]}
+{"t":"object","id":{"obj":2},"name":"Wizard","flags":["player","programmer","wizard"],"owner":{"obj":2},"location":{"obj":-1},"parents":[{"obj":1}],"last_move":null,"verbs":[],"properties":[],"overrides":[]}
+{"t":"object","id":{"obj":3},"name":"ParentB","flags":["read","fertile"],"owner":{"obj":2},"location":{"obj":-1},"parents":[],"last_move":null,"verbs":[],"properties":[{"name":"from_b","owner":{"obj":2},"perms":"rc","value":"b"}],"overrides":[]}
+{"t":"object","id":{"obj":4},"name":"Child","flags":["read"],"owner":{"obj":2},"location":{"obj":-1},"parents":[{"obj":1},{"obj":3}],"last_move":null,"verbs":[],"properties":[{"name":"top_waif","owner":{"obj":2},"perms":"rc","value":{"waif":{"class":{"obj":1}}}},{"name":"nested_waif","owner":{"obj":2},"perms":"rc","value":[{"waif":{"class":{"obj":1}}}]},{"name":"tint","owner":{"obj":2},"perms":"rc","value":{"color":"#ff00aa"}}],"overrides":[{"definer":{"obj":1},"name":"from_a","value":"child_a"},{"definer":{"obj":3},"name":"from_b","value":"child_b"}]}
+{"t":"runtime","server":"toaststunt","version":"2.7.0","data":{"tasks":[]}}
+{"t":"end","objects":4}

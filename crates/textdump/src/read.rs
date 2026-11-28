@@ -33,14 +33,14 @@ use crate::{
 use moor_common::model::{CompileError, WorldStateError};
 use moor_compiler::{CompileOptions, compile};
 use moor_var::{
-    Error, ErrorCode, List, NOTHING, Obj, Sequence, Symbol, Var, VarType, Variant,
+    Error, ErrorCode, List, NOTHING, Obj, Symbol, Var, VarType, Variant,
     program::{
         labels::Label,
         names::Name,
         opcode::{ScatterArgs, ScatterLabel},
     },
-    v_binary, v_bool_int, v_err, v_error, v_float, v_flyweight, v_int, v_list, v_map, v_none,
-    v_obj, v_str, v_sym,
+    v_binary, v_err, v_error, v_float, v_flyweight, v_int, v_list, v_map, v_none, v_obj, v_str,
+    v_sym,
 };
 
 pub const TYPE_CLEAR: i64 = 5;
@@ -240,9 +240,9 @@ impl<R: Read> TextdumpReader<R> {
             VarType::TYPE_BOOL => {
                 // ToastStunt writes booleans as 0/1 numbers, mooR writes "true"/"false" strings
                 if matches!(&self.version, ToastStunt(_)) {
-                    v_bool_int(self.read_num()? != 0)
+                    moor_var::v_bool(self.read_num()? != 0)
                 } else {
-                    v_bool_int(self.read_string()? == "true")
+                    moor_var::v_bool(self.read_string()? == "true")
                 }
             }
             VarType::TYPE_SYMBOL => {
@@ -485,6 +485,13 @@ impl<R: Read> TextdumpReader<R> {
         })
     }
     fn read_object(&mut self) -> Result<Option<Object>, TextdumpReaderError> {
+        self.read_object_inner(false)
+    }
+
+    fn read_object_inner(
+        &mut self,
+        force_anonymous: bool,
+    ) -> Result<Option<Object>, TextdumpReaderError> {
         let ospec = self.read_string()?;
         let ospec = ospec.trim();
 
@@ -513,7 +520,7 @@ impl<R: Read> TextdumpReader<R> {
         let name = self.read_string()?;
 
         // Parse the object ID - could be numeric, UUID (prefixed with 'u'), or anonymous
-        let oid = if name == "*anonymous*" {
+        let oid = if force_anonymous || name == "*anonymous*" {
             // This is an anonymous object - parse temporary ID and map it
             let Ok(temp_id) = oid_str.trim().parse::<i64>() else {
                 return Err(TextdumpReaderError::ParseError(
@@ -572,12 +579,14 @@ impl<R: Read> TextdumpReader<R> {
             }
             _ => self.read_objid()?,
         };
-        if let ToastStunt(v) = self.version
+        let last_move = if let ToastStunt(v) = self.version
             && v >= ToastDbvLastMove
         {
-            let _last_move = self.read_var()?;
-        }
-        let (contents, next, parent, child, sibling) = match self.version {
+            Some(self.read_var()?)
+        } else {
+            None
+        };
+        let (contents, next, parent, parents, child, sibling) = match self.version {
             ToastStunt(_) => {
                 let _contents = self.read_var()?;
                 let Some(_contents) = _contents.as_list() else {
@@ -586,37 +595,38 @@ impl<R: Read> TextdumpReader<R> {
                         self.line_num,
                     ));
                 };
-                let parents = self.read_var()?;
-                let parent = match parents.variant() {
-                    Variant::Obj(parent) => parent,
-                    Variant::List(parents) => {
-                        if parents.is_empty() {
-                            NOTHING
+                let parents_var = self.read_var()?;
+                let parents: Vec<Obj> = match parents_var.variant() {
+                    Variant::Obj(parent) => {
+                        if parent == NOTHING {
+                            Vec::new()
                         } else {
-                            let Ok(first) = parents.index(0) else {
-                                return Err(TextdumpReaderError::ParseError(
-                                    format!("invalid parent: {parents:?}"),
-                                    self.line_num,
-                                ));
-                            };
-
-                            let Some(parent) = first.as_object() else {
-                                return Err(TextdumpReaderError::ParseError(
-                                    format!("invalid parent: {parents:?}"),
-                                    self.line_num,
-                                ));
-                            };
-
-                            parent
+                            vec![parent]
                         }
+                    }
+                    Variant::List(list) => {
+                        let mut out = Vec::with_capacity(list.len());
+                        for item in list.iter() {
+                            let Some(parent) = item.as_object() else {
+                                return Err(TextdumpReaderError::ParseError(
+                                    format!("invalid parent: {parents_var:?}"),
+                                    self.line_num,
+                                ));
+                            };
+                            if parent != NOTHING {
+                                out.push(parent);
+                            }
+                        }
+                        out
                     }
                     _ => {
                         return Err(TextdumpReaderError::ParseError(
-                            format!("invalid parent: {parents:?}"),
+                            format!("invalid parent: {parents_var:?}"),
                             self.line_num,
                         ));
                     }
                 };
+                let parent = parents.first().copied().unwrap_or(NOTHING);
                 let _children = self.read_var()?;
                 let Some(_children) = _children.as_list() else {
                     return Err(TextdumpReaderError::ParseError(
@@ -624,7 +634,7 @@ impl<R: Read> TextdumpReader<R> {
                         self.line_num,
                     ));
                 };
-                (NOTHING, NOTHING, parent, NOTHING, NOTHING)
+                (NOTHING, NOTHING, parent, parents, NOTHING, NOTHING)
             }
             _ => {
                 let contents = self.read_objid()?;
@@ -632,7 +642,12 @@ impl<R: Read> TextdumpReader<R> {
                 let parent = self.read_objid()?;
                 let child = self.read_objid()?;
                 let sibling = self.read_objid()?;
-                (contents, next, parent, child, sibling)
+                let parents = if parent == NOTHING {
+                    Vec::new()
+                } else {
+                    vec![parent]
+                };
+                (contents, next, parent, parents, child, sibling)
             }
         };
         let num_verbs = self.read_num()? as usize;
@@ -662,10 +677,12 @@ impl<R: Read> TextdumpReader<R> {
             contents,
             next,
             parent,
+            parents,
             child,
             sibling,
             name,
             flags,
+            last_move,
             verbdefs,
             propdefs,
             propvals,
@@ -1008,7 +1025,7 @@ impl<R: Read> TextdumpReader<R> {
         Ok(())
     }
     pub fn read_textdump(&mut self) -> Result<Textdump, TextdumpReaderError> {
-        let (objects, users, verbs) = match &self.version {
+        let (max_object, objects, anonymous_objects, users, verbs) = match &self.version {
             TextdumpVersion::ToastStunt(_) => {
                 // The Toast versions of the textdump have a different format, where a bunch of stuff
                 // (like tasks, etc. are mixed inline)
@@ -1064,14 +1081,17 @@ impl<R: Read> TextdumpReader<R> {
                     }
                 }
 
-                // Now read some anon objects? and throw away. Toast stuff.
+                // Read anonymous object bodies and retain them for lossless converters.
+                let mut anonymous_objects = BTreeMap::new();
                 loop {
-                    let nobjs = self.read_num()?;
-                    if nobjs == 0 {
+                    let nanon = self.read_num()?;
+                    if nanon == 0 {
                         break;
                     }
-                    for _i in 0..nobjs {
-                        let _anon = self.read_object()?;
+                    for _i in 0..nanon {
+                        if let Some(anon) = self.read_object_inner(true)? {
+                            anonymous_objects.insert(anon.id, anon);
+                        }
                     }
                 }
 
@@ -1082,7 +1102,8 @@ impl<R: Read> TextdumpReader<R> {
                     let verb = self.read_verb()?;
                     verbs.insert((verb.objid, verb.verbnum), verb);
                 }
-                (objects, users, verbs)
+                let max_object = if nobjs > 0 { (nobjs - 1) as i32 } else { -1 };
+                (max_object, objects, anonymous_objects, users, verbs)
             }
             TextdumpVersion::LambdaMOO(_) => {
                 let (nobjs, nprogs, _, nusers) = (
@@ -1115,7 +1136,8 @@ impl<R: Read> TextdumpReader<R> {
                     verbs.insert((verb.objid, verb.verbnum), verb);
                 }
 
-                (objects, users, verbs)
+                let max_object = if nobjs > 0 { (nobjs - 1) as i32 } else { -1 };
+                (max_object, objects, BTreeMap::new(), users, verbs)
             }
             TextdumpVersion::Moor(_, _, _) => {
                 let (nobjs, nprogs, _, nusers) = (
@@ -1151,13 +1173,16 @@ impl<R: Read> TextdumpReader<R> {
                 // Moor format has simple task queue at the end
                 self.read_task_queue()?;
 
-                (objects, users, verbs)
+                let max_object = if nobjs > 0 { (nobjs - 1) as i32 } else { -1 };
+                (max_object, objects, BTreeMap::new(), users, verbs)
             }
         };
 
         Ok(Textdump {
             version_string: self.version_string.clone(),
+            max_object,
             objects,
+            anonymous_objects,
             users,
             verbs,
         })

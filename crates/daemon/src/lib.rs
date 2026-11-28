@@ -296,6 +296,28 @@ fn perform_import(
             )?;
             true
         }
+        ImportFormat::Jsonl => {
+            let options = moor_jsonl::JsonlImportOptions {
+                on_unsupported: moor_jsonl::UnsupportedPolicy::Fail,
+                continue_on_compile_errors: false,
+                allow_native_verbs: true,
+                bool_type: config.features.bool_type,
+                anonymous_objects: config.features.anonymous_objects,
+                custom_errors: config.features.custom_errors,
+                compile_options: config.features.compile_options(),
+            };
+            let report =
+                moor_jsonl::import_jsonl_path(loader_interface.as_mut(), import_path, &options)?;
+            info!(
+                "Imported {} objects ({} anonymous) w/ {} verbs, {} properties and {} overrides from JSONL",
+                report.objects,
+                report.anonymous_objects,
+                report.verbs,
+                report.properties,
+                report.overrides
+            );
+            true
+        }
     };
 
     if commit {
@@ -670,6 +692,7 @@ pub fn run(runtime_config: DaemonRuntimeConfig, runtime: DaemonRuntime) -> Resul
             let import_format_name = match &config.import_export.import_format {
                 ImportFormat::Objdef => "objdef",
                 ImportFormat::Textdump => "textdump",
+                ImportFormat::Jsonl => "jsonl",
             };
             info!("Loading {} from {:?}", import_format_name, import_path);
             let loader_interface = database

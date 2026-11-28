@@ -305,9 +305,12 @@ ignored.
 
 These options control database import and checkpoint export functionality:
 
-- `--import <PATH>`: Path to a textdump or objdef directory to import
+- `--import <PATH>`: Path to a textdump, objdef directory, or JSONL file (`.jsonl` / `.jsonl.gz`) to
+  import
 - `--export <PATH>`: Path to export checkpoints into (always uses objdef format)
-- `--import-format <FORMAT>` (default: `Textdump`): Format to import from (Textdump or Objdef)
+- `--import-format <FORMAT>` (default: `Textdump`): Format to import from (`Textdump`, `Objdef`, or
+  `Jsonl`). See [JSONL Interchange Format Reference](jsonl-file-format.md) for the `moo-jsonl` v3
+  format.
 - `--checkpoint-interval-seconds <SECONDS>`: Interval between database checkpoints
 
 `--import` is used only when creating a new database. If the requested database already exists, mooR

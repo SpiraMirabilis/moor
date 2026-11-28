@@ -68,6 +68,7 @@ fast-telemetry.workspace = true
 moor-common = { path = "../common" }
 moor-compiler = { path = "../compiler" }
 moor-db = { path = "../db" }
+moor-jsonl = { path = "../jsonl" }
 moor-kernel = { path = "../kernel" }
 moor-objdef = { path = "../objdef" }
 moor-runtime-api = { path = "../runtime-api", default-features = false }

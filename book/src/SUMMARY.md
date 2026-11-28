@@ -67,6 +67,7 @@
   - [Importing and Exporting Objdef Databases](the-system/object-packaging.md)
   - [Loading and Updating Individual Objects](the-system/object-loading.md)
   - [Object Definition File Format Reference](the-system/objdef-file-format.md)
+  - [JSONL Interchange Format Reference](the-system/jsonl-file-format.md)
   - [Telnet-Host Commands and Assumptions](the-system/telnet-host-commands-and-assumptions.md)
   - [Emergency Medical Hologram Tool (moor-emh)](the-system/moor-emh-tool.md)
   - [Networking](./the-moo-programming-language/networking.md)

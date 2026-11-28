@@ -16,6 +16,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `moo-jsonl` v3 database interchange format (`crates/jsonl`): streaming reader, writer, importer,
+  exporter, and offline LambdaMOO/ToastStunt textdump-to-JSONL converter supporting `.jsonl` and
+  `.jsonl.gz`. Wired into `--import-format jsonl` in `moor` and `moor-daemon`, `--src-jsonl` /
+  `--out-jsonl` / `--direct-convert` in `moorc`, and `export --format jsonl` in `moor-emh`, with
+  format documentation in `book/src/the-system/jsonl-file-format.md`.
 - SQLite client built-in functions ported from ToastStunt (`sqlite_open`, `sqlite_close`,
   `sqlite_handles`, `sqlite_info`, `sqlite_status`, `sqlite_query`, `sqlite_execute`,
   `sqlite_prepare`, `sqlite_next_row`, `sqlite_column_names`, `sqlite_finalize`, `sqlite_delete`,

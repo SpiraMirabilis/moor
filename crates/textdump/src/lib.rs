@@ -14,7 +14,7 @@
 pub use load_textdump::{TextdumpImportOptions, read_textdump, textdump_load};
 use moor_compiler::CompileOptions;
 use moor_var::{Obj, Symbol, Var};
-pub use read::{TextdumpReader, WaifLocation};
+pub use read::{TextdumpReader, TextdumpReaderError, WaifLocation};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 /// Representation of the structure of objects verbs etc as read from a LambdaMOO textdump'd db
@@ -188,10 +188,12 @@ pub struct Object {
     pub contents: Obj,
     pub next: Obj,
     pub parent: Obj,
+    pub parents: Vec<Obj>,
     pub child: Obj,
     pub sibling: Obj,
     pub name: String,
     pub flags: u8,
+    pub last_move: Option<Var>,
     pub verbdefs: Vec<Verbdef>,
     pub propdefs: Vec<Symbol>,
     pub propvals: Vec<Propval>,
@@ -207,7 +209,9 @@ pub struct Verb {
 
 pub struct Textdump {
     pub version_string: String,
+    pub max_object: i32,
     pub objects: BTreeMap<Obj, Object>,
+    pub anonymous_objects: BTreeMap<Obj, Object>,
     #[allow(dead_code)]
     pub users: Vec<Obj>,
     pub verbs: BTreeMap<(Obj, usize), Verb>,

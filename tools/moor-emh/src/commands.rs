@@ -21,6 +21,7 @@ use moor_common::model::{Named, ObjectKind, ValSet};
 use moor_common::tasks::{AbortReason, SessionFactory, TaskEnding, TaskOutcome};
 use moor_compiler::to_literal;
 use moor_db::{Database, TxDB};
+use moor_jsonl::{JsonlExportOptions, export_snapshot_to_path};
 use moor_kernel::{SchedulerClient, config::FeaturesConfig};
 use moor_objdef::dump_snapshot_object_definitions;
 use moor_var::{Obj, Symbol};
@@ -48,7 +49,7 @@ pub(crate) fn print_help() {
     println!("  prog #OBJ:VERB                     Program a verb (multi-line)");
     println!("  list #OBJ:VERB                     Show verb code");
     println!("  dump #OBJ [--file PATH]            Dump object to file or console");
-    println!("  export DIRECTORY                    Export database as objdef files");
+    println!("  export [--format objdef|jsonl] PATH Export database as objdef dir or JSONL file");
     println!("  load [--file PATH] [options]       Load object from file or console");
     println!("  reload [#OBJ] [--file PATH]        Replace object contents from file or console");
     println!("  su #OBJ                            Switch to different player object");
@@ -641,20 +642,63 @@ pub(crate) fn cmd_dump(
     Ok(())
 }
 
-/// Export the complete database to an objdef directory.
+/// Export the complete database to an objdef directory or a moo-jsonl v3 file.
 pub(crate) fn cmd_export(database: &TxDB, args: &str) -> Result<(), Report> {
     let parsed = parse_flags(args);
+    parsed.validate_flags(&["format", "jsonl"])?;
     let Some(output_arg) = parsed.first_positional() else {
-        bail!("Usage: export DIRECTORY");
+        bail!("Usage: export [--format objdef|jsonl] [--jsonl] PATH");
     };
+
+    let format = if parsed.get_bool("jsonl") {
+        "jsonl"
+    } else {
+        parsed.get_string("format").unwrap_or("objdef")
+    };
+    if format != "objdef" && format != "jsonl" {
+        bail!("Unsupported export format '{format}' (expected 'objdef' or 'jsonl')");
+    }
 
     let output_path = PathBuf::from(output_arg);
     let Some(output_name) = output_path.file_name() else {
-        bail!("Export path must name a directory");
+        let kind = if format == "jsonl" {
+            "file"
+        } else {
+            "directory"
+        };
+        bail!("Export path must name a {kind}");
     };
 
     if output_path.exists() {
         bail!("Export path already exists: {}", output_path.display());
+    }
+
+    info!(path = ?output_path, format, "Creating database snapshot for export");
+    let snapshot = database
+        .create_snapshot()
+        .map_err(|e| eyre!("Failed to create database snapshot: {e}"))?;
+
+    if format == "jsonl" {
+        println!("Writing JSONL export to {}...", output_path.display());
+        let stats = export_snapshot_to_path(
+            snapshot.as_ref(),
+            &output_path,
+            &JsonlExportOptions::default(),
+        )
+        .map_err(|e| {
+            eyre!(
+                "Failed to write JSONL export to {}: {e}",
+                output_path.display()
+            )
+        })?;
+        print_success(format!(
+            "Exported {} objects ({} verbs, {} properties) to {}",
+            stats.objects,
+            stats.verbs,
+            stats.properties,
+            output_path.display()
+        ));
+        return Ok(());
     }
 
     let mut in_progress_name = output_name.to_os_string();
@@ -666,11 +710,6 @@ pub(crate) fn cmd_export(database: &TxDB, args: &str) -> Result<(), Report> {
             in_progress_path.display()
         );
     }
-
-    info!(path = ?output_path, "Creating database snapshot for objdef export");
-    let snapshot = database
-        .create_snapshot()
-        .map_err(|e| eyre!("Failed to create database snapshot: {e}"))?;
 
     println!("Writing objects to {}...", in_progress_path.display());
     let stats =

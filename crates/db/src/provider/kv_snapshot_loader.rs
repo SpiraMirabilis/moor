@@ -57,6 +57,8 @@ pub(crate) struct KvSnapshotLoader {
     pub object_propvalues_table: TableId,
     pub object_propflags_table: TableId,
     pub entity_metadata_table: TableId,
+    pub object_last_move_table: TableId,
+    pub sequences_table: TableId,
 }
 
 struct KvSnapshotExportSession<'a> {
@@ -67,6 +69,7 @@ struct KvSnapshotExportSession<'a> {
     ancestry: ObjectAncestryIndex,
     locations: ObjectRelationCursor<'a, Obj>,
     names: ObjectRelationCursor<'a, StringHolder>,
+    last_moves: ObjectRelationCursor<'a, Var>,
     verbdefs: ObjectRelationCursor<'a, Vec<SnapshotVerbDefinition>>,
     propdefs: PropertyDefinitionIndex,
     programs: RelationCursor<'a, VerbKey, ProgramType>,
@@ -956,6 +959,32 @@ impl SnapshotInterface for KvSnapshotLoader {
         }
         Ok(properties)
     }
+
+    fn max_object(&self) -> Result<Obj, WorldStateError> {
+        let key = crate::engine::moor_db::SEQUENCE_MAX_OBJECT.to_le_bytes();
+        let Some(bytes) = self
+            .snapshot
+            .get(self.sequences_table, &key)
+            .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?
+        else {
+            return Ok(NOTHING);
+        };
+        let raw: [u8; 8] = bytes
+            .get(..8)
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or_else(|| {
+                WorldStateError::DatabaseError(format!(
+                    "Invalid max_object sequence length: {}",
+                    bytes.len()
+                ))
+            })?;
+        let seq = i64::from_le_bytes(raw);
+        if seq < 0 {
+            Ok(NOTHING)
+        } else {
+            Ok(Obj::mk_id(seq as i32))
+        }
+    }
 }
 
 impl KvSnapshotLoader {
@@ -1074,6 +1103,7 @@ impl<'a> KvSnapshotExportSession<'a> {
             ancestry,
             locations: ObjectRelationCursor::new(snapshot, loader.object_location_table)?,
             names: ObjectRelationCursor::new(snapshot, loader.object_name_table)?,
+            last_moves: ObjectRelationCursor::new(snapshot, loader.object_last_move_table)?,
             verbdefs: ObjectRelationCursor::with_decoder(
                 snapshot,
                 loader.object_verbdefs_table,
@@ -1111,6 +1141,7 @@ impl SnapshotExportSession for KvSnapshotExportSession<'_> {
             .names
             .take(&order_key)?
             .ok_or(WorldStateError::ObjectNotFound(ObjectRef::Id(oid)))?;
+        let last_move = self.last_moves.take(&order_key)?;
 
         let mut programs = self.programs.take_object(&order_key)?;
         let mut metadata = self.entity_metadata.take_object(&order_key)?;
@@ -1124,6 +1155,7 @@ impl SnapshotExportSession for KvSnapshotExportSession<'_> {
             let mut entity_metadata = take_metadata(&mut metadata.verbs, uuid);
             entity_metadata.sort_by_key(|(key, _)| key.as_string());
             verbs.push(SnapshotExportVerb {
+                uuid,
                 names: definition.names,
                 argspec: definition.argspec,
                 owner: definition.owner,
@@ -1154,6 +1186,7 @@ impl SnapshotExportSession for KvSnapshotExportSession<'_> {
             owner,
             location,
             flags,
+            last_move,
             metadata: metadata.object,
             verbs,
             properties,

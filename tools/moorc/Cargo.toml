@@ -30,6 +30,7 @@ assets = [
 moor-common = { path = "../../crates/common" }
 moor-compiler = { path = "../../crates/compiler" }
 moor-db = { path = "../../crates/db" }
+moor-jsonl = { path = "../../crates/jsonl" }
 moor-kernel = { path = "../../crates/kernel" }
 moor-moot = { path = "../../crates/testing/moot" }
 moor-objdef = { path = "../../crates/objdef" }

@@ -62,6 +62,7 @@ const INPROC_ENROLLMENT_ENDPOINT: &str = "inproc://moor-services-enrollment";
 enum Format {
     Textdump,
     Objdef,
+    Jsonl,
 }
 
 impl From<Format> for ImportFormat {
@@ -69,6 +70,7 @@ impl From<Format> for ImportFormat {
         match value {
             Format::Textdump => ImportFormat::Textdump,
             Format::Objdef => ImportFormat::Objdef,
+            Format::Jsonl => ImportFormat::Jsonl,
         }
     }
 }
@@ -135,7 +137,7 @@ struct Args {
         short,
         long,
         value_name = "import",
-        help = "Path to a textdump or objdef directory to import",
+        help = "Path to a textdump, objdef directory, or JSONL file to import",
         value_hint = ValueHint::FilePath
     )]
     import: Option<PathBuf>,
