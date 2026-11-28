@@ -27,10 +27,9 @@ use crate::{
     EntityMetadataKey, Error, PropertyKey, StringHolder, VerbKey,
     api::world_state::db_counters,
     engine::moor_db::{Caches, SEQUENCE_MAX_OBJECT, WorldStateEdit, WorldStateTransaction},
-    provider::fjall_provider::{EncodeFjallValue, FjallCodec, FjallProvider},
-    tx::{EncodeFor, RelationTransaction},
+    provider::Provider,
+    tx::RelationTransaction,
 };
-use byteview::ByteView;
 use moor_common::util::Instant;
 use moor_common::{
     model::{
@@ -49,12 +48,8 @@ use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-type RTx<Domain, Codomain> = RelationTransaction<
-    Domain,
-    Codomain,
-    FjallProvider<Domain, Codomain>,
-    crate::engine::moor_db::TransactionRelations,
->;
+type RTx<Domain, Codomain, P> =
+    RelationTransaction<Domain, Codomain, P, crate::engine::moor_db::TransactionRelations>;
 
 pub(crate) struct PropertyPermMemo {
     known_propflags: HashSet<PropertyKey>,
@@ -127,33 +122,29 @@ fn database_error(error: &Error, message: String) -> WorldStateError {
 }
 
 /// Upsert helper with shared trait bounds for relation-backed fields.
-fn upsert<Domain, Codomain>(
-    table: &mut RTx<Domain, Codomain>,
+fn upsert<Domain, Codomain, P>(
+    table: &mut RTx<Domain, Codomain, P>,
     d: Domain,
     c: Codomain,
 ) -> Result<Option<Codomain>, Error>
 where
     Domain: crate::tx::RelationDomain,
     Codomain: crate::tx::RelationCodomain,
-    FjallProvider<Domain, Codomain>:
-        EncodeFor<Domain, Stored = ByteView> + EncodeFor<Codomain, Stored = ByteView>,
-    FjallCodec: EncodeFjallValue<Codomain>,
+    P: Provider<Domain, Codomain>,
 {
     table.upsert(d, c)
 }
 
 /// Insert helper for relations that guarantee domain-key uniqueness.
-fn insert_guaranteed_unique<Domain, Codomain>(
-    table: &mut RTx<Domain, Codomain>,
+fn insert_guaranteed_unique<Domain, Codomain, P>(
+    table: &mut RTx<Domain, Codomain, P>,
     d: Domain,
     c: Codomain,
 ) -> Result<(), Error>
 where
     Domain: crate::tx::RelationDomain,
     Codomain: crate::tx::RelationCodomain,
-    FjallProvider<Domain, Codomain>:
-        EncodeFor<Domain, Stored = ByteView> + EncodeFor<Codomain, Stored = ByteView>,
-    FjallCodec: EncodeFjallValue<Codomain>,
+    P: Provider<Domain, Codomain>,
 {
     table.insert_guaranteed_unique(d, c)
 }

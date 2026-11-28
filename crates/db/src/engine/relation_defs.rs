@@ -68,7 +68,7 @@ where
 ///
 /// For each relation `field_name: Domain => Codomain`, the macro generates:
 /// - A field in the `Relations` struct of type `Relation<Domain, Codomain, Provider>`, where
-///   `Provider` is the bracketed provider type, or `FjallProvider<Domain, Codomain>` if none is given
+///   `Provider` is the bracketed provider type, or `KvProvider<Domain, Codomain>` if none is given
 /// - A field in the `RelationCheckers` struct for commit checking
 /// - A field in the `WorkingSets` struct for transaction working sets
 /// - A field in the `WorldStateTransaction` struct for relation transactions
@@ -108,16 +108,16 @@ where
 /// # Providers
 ///
 /// A relation's provider stores its tuples. The provider type must implement
-/// `Provider<Domain, Codomain>` and have `new(relation_name, keyspace)` and `partition()`.
+/// `Provider<Domain, Codomain>` and have `new(relation_name, engine, table)` and `table()`.
 ///
 /// # Dependencies
 ///
 /// The macro requires the `pastey` crate for token concatenation to generate
 /// unique variable names for each relation during initialization.
 macro_rules! define_relations {
-    // The provider a relation declares in brackets, or `FjallProvider` by default.
+    // The provider a relation declares in brackets, or `KvProvider` by default.
     (@provider_type [$provider:ty], $domain:ty, $codomain:ty) => { $provider };
-    (@provider_type [], $domain:ty, $codomain:ty) => { FjallProvider<$domain, $codomain> };
+    (@provider_type [], $domain:ty, $codomain:ty) => { KvProvider<$domain, $codomain> };
 
     // Entry point: parse all items
     (
@@ -422,29 +422,21 @@ macro_rules! define_relations {
             }
 
             impl Relations {
-                /// Initialize all relations from the given keyspace and configuration.
+                /// Initialize all relations from the given storage engine and configuration.
                 ///
-                /// This method creates keyspaces, providers, and relations for each
-                /// defined relation, and seeds them by scanning for existing data.
-                ///
-                /// # Parameters
-                /// - `keyspace`: The fjall database to create keyspaces in
-                /// - `config`: Database configuration containing keyspace options
+                /// This method opens tables, providers, and relations for each
+                /// defined relation.
                 fn init(
-                    keyspace: &fjall::Database,
+                    engine: &std::sync::Arc<dyn crate::storage::StorageEngine>,
                     config: &DatabaseConfig,
                     db_path: &std::path::Path,
                 ) -> Result<Self, crate::DatabaseOpenError> {
+                    let default_table_config = crate::TableConfig::default();
                     $(
-                        // Create keyspace using field name as keyspace name
-                        let [<$field _partition>] = keyspace
-                            .keyspace(
+                        let [<$field _table>] = engine
+                            .open_table(
                                 stringify!($field),
-                                || config
-                                    .$field
-                                    .clone()
-                                    .unwrap_or_default()
-                                    .keyspace_options(),
+                                config.$field.as_ref().unwrap_or(&default_table_config),
                             )
                             .map_err(|e| crate::DatabaseOpenError::Keyspace {
                                 path: db_path.to_path_buf(),
@@ -452,10 +444,11 @@ macro_rules! define_relations {
                                 detail: e.to_string(),
                             })?;
 
-                        // Create the provider for this relation keyspace.
+                        // Create the provider for this relation table.
                         let [<$field _provider>] = <define_relations!(@provider_type $provider, $domain, $codomain)>::new(
                             stringify!($field),
-                            [<$field _partition>],
+                            engine.clone(),
+                            [<$field _table>],
                         );
 
                         // Create relation with symbolized field name
@@ -520,24 +513,47 @@ macro_rules! define_relations {
 
                 fn compact_relations(
                     &self,
+                    engine: &dyn crate::storage::StorageEngine,
                     relations: &[DatabaseRelation],
-                ) -> Vec<crate::RelationCompactionResult> {
+                ) -> Result<Vec<crate::RelationCompactionResult>, String> {
                     relations
                         .iter()
                         .copied()
-                        .map(|relation| match relation {
-                            $(
-                                DatabaseRelation::[<$field:camel>] =>
-                                    crate::provider::fjall_maintenance::major_compact(
-                                        relation,
-                                        self.$field.provider().partition(),
-                                    ),
-                            )*
+                        .map(|relation| {
+                            let table = match relation {
+                                $(
+                                    DatabaseRelation::[<$field:camel>] => self.$field.provider().table(),
+                                )*
+                            };
+                            match engine.compact(table).map_err(|e| e.to_string())? {
+                                crate::storage::CompactionOutcome::Completed {
+                                    bytes_before,
+                                    bytes_after,
+                                } => Ok(crate::RelationCompactionResult::completed(
+                                    relation,
+                                    bytes_before,
+                                    bytes_after,
+                                )),
+                                crate::storage::CompactionOutcome::Failed {
+                                    bytes_before,
+                                    bytes_after,
+                                    error,
+                                } => Ok(crate::RelationCompactionResult::failed(
+                                    relation,
+                                    bytes_before,
+                                    bytes_after,
+                                    error,
+                                )),
+                                crate::storage::CompactionOutcome::Unsupported => Err(
+                                    "Storage engine does not support relation compaction"
+                                        .to_string(),
+                                ),
+                            }
                         })
                         .collect()
                 }
 
-                /// Consume published working sets into a Fjall commit batch.
+                /// Consume published working sets into a storage commit batch.
                 fn working_sets_to_batch(
                     &self,
                     working_sets: RelationWorkingSets,

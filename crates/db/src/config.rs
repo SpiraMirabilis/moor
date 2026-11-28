@@ -11,17 +11,23 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use fjall::KeyspaceCreateOptions;
+use crate::storage::EngineKind;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatabaseConfig {
+    /// Storage engine backend. When omitted (`None`), opening an existing path auto-detects the
+    /// engine and creating a new database uses the default engine (`fjall`).
+    #[serde(default)]
+    pub engine: Option<EngineKind>,
     /// Per-table configurations
     pub object_location: Option<TableConfig>,
+    /// Unused legacy field kept for YAML configuration compatibility.
     pub object_contents: Option<TableConfig>,
     pub object_flags: Option<TableConfig>,
     pub object_parent: Option<TableConfig>,
+    /// Unused legacy field kept for YAML configuration compatibility.
     pub object_children: Option<TableConfig>,
     pub object_owner: Option<TableConfig>,
     pub object_name: Option<TableConfig>,
@@ -40,6 +46,7 @@ const LARGE_MEMTABLE_SIZE: u64 = 512 * 1024 * 1024; // 512 MiB
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
+            engine: None,
             object_location: None,
             object_contents: None,
             object_flags: None,
@@ -69,17 +76,6 @@ impl Default for DatabaseConfig {
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableConfig {
-    /// Various fjall keyspace creation options.
-    /// Refer to the fjall documentation for more information.
+    /// Fjall memtable size limit in bytes. Ignored by engines without memtables.
     pub max_memtable_size: Option<u64>,
-}
-
-impl TableConfig {
-    pub fn keyspace_options(&self) -> KeyspaceCreateOptions {
-        let mut opts = KeyspaceCreateOptions::default();
-        if let Some(max_memtable_size) = self.max_memtable_size {
-            opts = opts.max_memtable_size(max_memtable_size);
-        }
-        opts
-    }
 }

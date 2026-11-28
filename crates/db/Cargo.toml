@@ -13,6 +13,10 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Interfaces for describing the worldstate of a moor database"
 
+[features]
+default = ["engine-fjall"]
+engine-fjall = ["dep:fjall"]
+
 [[bench]]
 name = "tx_worldstate_benches"
 harness = false
@@ -37,6 +41,7 @@ harness = false
 eyre.workspace = true
 micromeasure.workspace = true
 moor-edn = { path = "../testing/edn" }
+serde_json.workspace = true
 shuttle.workspace = true
 tempfile.workspace = true
 
@@ -57,7 +62,7 @@ planus.workspace = true
 serde.workspace = true
 
 # Database & Persistence
-fjall.workspace = true
+fjall = { workspace = true, optional = true }
 
 # Async Runtime & Concurrency
 arc-swap.workspace = true

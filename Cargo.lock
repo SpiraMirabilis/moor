@@ -4406,6 +4406,7 @@ dependencies = [
  "rand 0.10.4",
  "semver",
  "serde",
+ "serde_json",
  "shuttle",
  "smallvec",
  "tempfile",

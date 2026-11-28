@@ -14,11 +14,12 @@
 //! A storage batch and its metadata advance together through consuming states.
 
 use super::*;
+use crate::storage::{CommitStats, StorageEngine, WriteOp};
 
 pub(super) struct PreparedPersistence<'a> {
-    db: &'a fjall::Database,
+    engine: &'a dyn StorageEngine,
     state: &'a mut WriterState,
-    write_batch: fjall::OwnedWriteBatch,
+    write_ops: Vec<WriteOp>,
     version: u64,
     transaction: u64,
     property_value_changes: Vec<PropertyValueChainChange>,
@@ -28,14 +29,14 @@ pub(super) struct PreparedPersistence<'a> {
 
 /// Only a successful storage commit can create a completion capability.
 pub(super) struct PersistedBatch<'a> {
-    db: &'a fjall::Database,
+    engine: &'a dyn StorageEngine,
     state: &'a mut WriterState,
     version: u64,
 }
 
 impl<'a> PreparedPersistence<'a> {
     pub(super) fn prepare(
-        db: &'a fjall::Database,
+        engine: &'a dyn StorageEngine,
         batch: EncodedCommitBatch,
         state: &'a mut WriterState,
         rollup_encoder: &RollupEncoder,
@@ -53,34 +54,41 @@ impl<'a> PreparedPersistence<'a> {
             mut encoding,
         } = batch;
         let transaction = timestamp.0;
-        let mut write_batch = db.batch();
+        let mut write_ops = Vec::with_capacity(operations.len());
         let mut property_value_changes = Vec::new();
         let property_value_record_version = state.next_property_value_record_version;
 
         for op in operations {
-            let EncodedBatchOp { partition, op_type } = op;
+            let EncodedBatchOp { table, op_type } = op;
             match op_type {
                 EncodedBatchOpType::Insert { key, value } => {
-                    write_batch.insert(&partition, key, value);
+                    write_ops.push(WriteOp::Put { table, key, value });
                 }
                 EncodedBatchOpType::Delete { key } => {
-                    write_batch.remove(&partition, key);
+                    write_ops.push(WriteOp::Delete { table, key });
                 }
                 EncodedBatchOpType::PropertyValue(op) => {
                     let EncodedPropertyValueOp { property, mutation } = op;
                     let previous_chain = state.property_value_chains.get(&property);
                     match mutation {
                         EncodedPropertyValueMutation::Replace { record } => {
-                            let key = encode_property_value_record_key(
-                                &property,
-                                property_value_record_version,
+                            let key = ByteView::from(
+                                &encode_property_value_record_key(
+                                    &property,
+                                    property_value_record_version,
+                                )[..],
                             );
-                            write_batch.insert(&partition, key, record);
+                            write_ops.push(WriteOp::Put {
+                                table,
+                                key,
+                                value: record,
+                            });
                             if let Some(chain) = previous_chain {
                                 for old_version in chain.record_versions() {
-                                    let key =
-                                        encode_property_value_record_key(&property, old_version);
-                                    write_batch.remove(&partition, key);
+                                    let key = ByteView::from(
+                                        &encode_property_value_record_key(&property, old_version)[..],
+                                    );
+                                    write_ops.push(WriteOp::Delete { table, key });
                                     encoding.encoded_bytes += PROPERTY_RECORD_KEY_BYTES;
                                 }
                             }
@@ -130,15 +138,22 @@ impl<'a> PreparedPersistence<'a> {
                                     ));
                                 }
 
-                                let key = encode_property_value_record_key(
-                                    &property,
-                                    property_value_record_version,
+                                let key = ByteView::from(
+                                    &encode_property_value_record_key(
+                                        &property,
+                                        property_value_record_version,
+                                    )[..],
                                 );
-                                write_batch.insert(&partition, key, rollup.record);
+                                write_ops.push(WriteOp::Put {
+                                    table,
+                                    key,
+                                    value: rollup.record,
+                                });
                                 for old_version in chain.record_versions() {
-                                    let key =
-                                        encode_property_value_record_key(&property, old_version);
-                                    write_batch.remove(&partition, key);
+                                    let key = ByteView::from(
+                                        &encode_property_value_record_key(&property, old_version)[..],
+                                    );
+                                    write_ops.push(WriteOp::Delete { table, key });
                                     encoding.encoded_bytes += PROPERTY_RECORD_KEY_BYTES;
                                 }
                                 property_value_changes.push(PropertyValueChainChange::Reset {
@@ -146,11 +161,17 @@ impl<'a> PreparedPersistence<'a> {
                                     full_version: property_value_record_version,
                                 });
                             } else {
-                                let key = encode_property_value_record_key(
-                                    &property,
-                                    property_value_record_version,
+                                let key = ByteView::from(
+                                    &encode_property_value_record_key(
+                                        &property,
+                                        property_value_record_version,
+                                    )[..],
                                 );
-                                write_batch.insert(&partition, key, record);
+                                write_ops.push(WriteOp::Put {
+                                    table,
+                                    key,
+                                    value: record,
+                                });
                                 property_value_changes.push(PropertyValueChainChange::Append {
                                     property,
                                     record_version: property_value_record_version,
@@ -161,9 +182,10 @@ impl<'a> PreparedPersistence<'a> {
                         EncodedPropertyValueMutation::Delete => {
                             if let Some(chain) = previous_chain {
                                 for old_version in chain.record_versions() {
-                                    let key =
-                                        encode_property_value_record_key(&property, old_version);
-                                    write_batch.remove(&partition, key);
+                                    let key = ByteView::from(
+                                        &encode_property_value_record_key(&property, old_version)[..],
+                                    );
+                                    write_ops.push(WriteOp::Delete { table, key });
                                     encoding.encoded_bytes += PROPERTY_RECORD_KEY_BYTES;
                                 }
                             }
@@ -185,9 +207,9 @@ impl<'a> PreparedPersistence<'a> {
         };
 
         Ok(Self {
-            db,
+            engine,
             state,
-            write_batch,
+            write_ops,
             version,
             transaction,
             property_value_changes,
@@ -197,32 +219,32 @@ impl<'a> PreparedPersistence<'a> {
     }
 
     pub(super) fn commit(self) -> Result<PersistedBatch<'a>, String> {
-        self.commit_with(|batch| {
-            batch
-                .commit()
-                .map_err(|error| format!("failed to commit Fjall write batch: {error}"))
+        let engine = self.engine;
+        self.commit_with(|ops| {
+            engine
+                .commit(&mut ops.into_iter())
+                .map_err(|error| error.to_string())
         })
     }
 
     fn commit_with(
         self,
-        store: impl FnOnce(fjall::OwnedWriteBatch) -> Result<(), String>,
+        store: impl FnOnce(Vec<WriteOp>) -> Result<CommitStats, String>,
     ) -> Result<PersistedBatch<'a>, String> {
         let Self {
-            db,
+            engine,
             state,
-            write_batch,
+            write_ops,
             version,
             transaction,
             property_value_changes,
             next_property_value_record_version,
             encoding,
         } = self;
-        let op_count = write_batch.len();
-        let outstanding_flushes_before = db.outstanding_flushes();
-        let active_compactions_before = db.active_compactions();
+        let op_count = write_ops.len();
+        let activity_before = engine.maintenance_activity();
         let commit_start = Instant::now();
-        store(write_batch)?;
+        store(write_ops)?;
         let commit_elapsed = commit_start.elapsed();
         db_counters()
             .timers_rare
@@ -261,6 +283,7 @@ impl<'a> PreparedPersistence<'a> {
             && let Some((slowest_target, slowest_encode_elapsed, slowest_encoded_bytes)) =
                 encoding.slowest
         {
+            let activity_after = engine.maintenance_activity();
             warn!(
                 op_count,
                 encoded_bytes = encoding.encoded_bytes,
@@ -271,13 +294,14 @@ impl<'a> PreparedPersistence<'a> {
                 slowest_target = %slowest_target,
                 ?slowest_encode_elapsed,
                 slowest_encoded_bytes,
-                outstanding_flushes_before,
-                outstanding_flushes_after = db.outstanding_flushes(),
-                active_compactions_before,
-                active_compactions_after = db.active_compactions(),
+                outstanding_flushes_before = activity_before.map(|(f, _)| f),
+                outstanding_flushes_after = activity_after.map(|(f, _)| f),
+                active_compactions_before = activity_before.map(|(_, c)| c),
+                active_compactions_after = activity_after.map(|(_, c)| c),
                 "Slow batch encoding. This value used the most encoding time. Split large property values across properties."
             );
         } else if commit_elapsed > WRITE_WARNING_DURATION {
+            let activity_after = engine.maintenance_activity();
             warn!(
                 op_count,
                 encoded_bytes = encoding.encoded_bytes,
@@ -285,15 +309,19 @@ impl<'a> PreparedPersistence<'a> {
                 transaction,
                 encode_elapsed = ?encoding.elapsed,
                 ?commit_elapsed,
-                outstanding_flushes_before,
-                outstanding_flushes_after = db.outstanding_flushes(),
-                active_compactions_before,
-                active_compactions_after = db.active_compactions(),
-                "Slow Fjall batch commit"
+                outstanding_flushes_before = activity_before.map(|(f, _)| f),
+                outstanding_flushes_after = activity_after.map(|(f, _)| f),
+                active_compactions_before = activity_before.map(|(_, c)| c),
+                active_compactions_after = activity_after.map(|(_, c)| c),
+                "Slow storage batch commit"
             );
         }
 
-        Ok(PersistedBatch { db, state, version })
+        Ok(PersistedBatch {
+            engine,
+            state,
+            version,
+        })
     }
 }
 
@@ -302,22 +330,22 @@ impl PersistedBatch<'_> {
         completed_version.store(self.version, Ordering::Release);
         self.state.next_version += 1;
         BatchWriter::reply_ready_barriers(self.state, self.version);
-        BatchWriter::reply_ready_snapshots(self.db, self.state, self.version);
+        BatchWriter::reply_ready_snapshots(self.engine, self.state, self.version);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fjall::{KeyspaceCreateOptions, Readable};
+    use crate::{TableConfig, storage::open_engine};
     use moor_var::v_int;
 
     #[test]
     fn storage_failure_preserves_metadata_and_success_completes_waiters() {
         let directory = tempfile::tempdir().unwrap();
-        let db = fjall::Database::builder(directory.path()).open().unwrap();
-        let partition = db
-            .keyspace("values", KeyspaceCreateOptions::default)
+        let engine = open_engine(directory.path(), None).unwrap();
+        let table = engine
+            .open_table("values", &TableConfig::default())
             .unwrap();
         let property = PropertyKey::new(&Obj::mk_id(42), Uuid::from_u128(7));
         let mut state = WriterState::new(AHashMap::new(), PROPERTY_VALUE_CHAIN_LIMITS);
@@ -330,11 +358,11 @@ mod tests {
             version: 1,
             timestamp: Timestamp(1),
             operations: vec![EncodedBatchOp {
-                partition: partition.clone(),
+                table,
                 op_type: EncodedBatchOpType::PropertyValue(EncodedPropertyValueOp {
                     property: property.clone(),
                     mutation: EncodedPropertyValueMutation::Replace {
-                        record: record.clone().into(),
+                        record: record.clone(),
                     },
                 }),
             }],
@@ -348,7 +376,7 @@ mod tests {
         state.barrier_waiters.push((1, reply));
         let (reply, snapshot) = oneshot::channel();
         state.snapshot_waiters.push((1, reply));
-        let result = PreparedPersistence::prepare(&db, batch(), &mut state, &rollup)
+        let result = PreparedPersistence::prepare(engine.as_ref(), batch(), &mut state, &rollup)
             .unwrap()
             .commit_with(|_| Err("injected storage error".to_string()));
         assert!(matches!(result, Err(ref e) if e == "injected storage error"));
@@ -360,9 +388,9 @@ mod tests {
         assert!(barrier.try_recv().is_err());
         assert!(snapshot.try_recv().is_err());
         let key = encode_property_value_record_key(&property, 1);
-        assert!(partition.get(key).unwrap().is_none());
+        assert!(engine.get(table, &key).unwrap().is_none());
 
-        let persisted = PreparedPersistence::prepare(&db, batch(), &mut state, &rollup)
+        let persisted = PreparedPersistence::prepare(engine.as_ref(), batch(), &mut state, &rollup)
             .unwrap()
             .commit()
             .unwrap();
@@ -380,8 +408,8 @@ mod tests {
         barrier.recv().unwrap().unwrap();
         let snapshot = snapshot.recv().unwrap().unwrap();
         assert_eq!(
-            snapshot.get(&partition, key).unwrap().unwrap().as_ref(),
-            record.as_slice()
+            snapshot.get(table, &key).unwrap().unwrap().as_ref(),
+            record.as_ref()
         );
     }
 }

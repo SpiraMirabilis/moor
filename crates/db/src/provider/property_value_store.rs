@@ -15,8 +15,10 @@
 
 use crate::{
     PropertyKey, db_counters,
+    storage::KvIter,
     tx::{OpType, Timestamp, WorkingSet},
 };
+use byteview::ByteView;
 use moor_common::{
     model::{WorldStateCountOp, WorldStateTimerOp},
     util::Instant,
@@ -286,7 +288,7 @@ pub(crate) fn encode_full_record(
     builder: &mut planus::Builder,
     value: &Var,
     logical_timestamp: Timestamp,
-) -> Result<Vec<u8>, PropertyValueRecordError> {
+) -> Result<ByteView, PropertyValueRecordError> {
     let payload =
         encode_db_var(builder, value).map_err(|_| PropertyValueRecordError::InvalidVarPayload)?;
     Ok(frame_record(
@@ -300,7 +302,7 @@ pub(crate) fn encode_list_append_record(
     builder: &mut planus::Builder,
     suffix: &List,
     logical_timestamp: Timestamp,
-) -> Result<Vec<u8>, PropertyValueRecordError> {
+) -> Result<ByteView, PropertyValueRecordError> {
     if suffix.is_empty() {
         return Err(PropertyValueRecordError::EmptyListAppend);
     }
@@ -318,15 +320,13 @@ fn frame_record(
     kind: PropertyValueRecordKind,
     logical_timestamp: Timestamp,
     payload: &[u8],
-) -> Vec<u8> {
-    let mut record = Vec::with_capacity(RECORD_HEADER_BYTES + payload.len());
-    record.extend_from_slice(&RECORD_MAGIC);
-    record.push(RECORD_FORMAT_VERSION);
-    record.push(kind.as_byte());
-    record.extend_from_slice(&[0, 0]);
-    record.extend_from_slice(&logical_timestamp.0.to_le_bytes());
-    record.extend_from_slice(payload);
-    record
+) -> ByteView {
+    let mut header = [0u8; RECORD_HEADER_BYTES];
+    header[..4].copy_from_slice(&RECORD_MAGIC);
+    header[4] = RECORD_FORMAT_VERSION;
+    header[5] = kind.as_byte();
+    header[8..16].copy_from_slice(&logical_timestamp.0.to_le_bytes());
+    ByteView::fused(&header, payload)
 }
 
 pub(crate) fn decode_property_value_record(
@@ -549,15 +549,15 @@ enum PropertyScanState {
     Terminal,
 }
 
-pub(crate) struct PropertyValueScan {
-    records: fjall::Iter,
+pub(crate) struct PropertyValueScan<'a> {
+    records: Box<dyn KvIter + 'a>,
     limits: PropertyValueChainLimits,
     state: PropertyScanState,
-    pending: Option<(fjall::Slice, fjall::Slice)>,
+    pending: Option<(ByteView, ByteView)>,
 }
 
-impl PropertyValueScan {
-    pub fn new(records: fjall::Iter, limits: PropertyValueChainLimits) -> Self {
+impl<'a> PropertyValueScan<'a> {
+    pub fn new(records: Box<dyn KvIter + 'a>, limits: PropertyValueChainLimits) -> Self {
         Self {
             records,
             limits,
@@ -576,7 +576,7 @@ impl PropertyValueScan {
     }
 }
 
-impl Iterator for PropertyValueScan {
+impl Iterator for PropertyValueScan<'_> {
     type Item = Result<(PropertyKey, ReconstructedPropertyValue), PropertyValueRecordError>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -594,7 +594,7 @@ impl Iterator for PropertyValueScan {
                         PropertyScanState::Idle | PropertyScanState::Terminal => None,
                     };
                 };
-                match record.into_inner() {
+                match record {
                     Ok(record) => record,
                     Err(error) => {
                         return self.fail(PropertyValueRecordError::Storage(error.to_string()));
@@ -635,10 +635,10 @@ impl Iterator for PropertyValueScan {
     }
 }
 
-impl std::iter::FusedIterator for PropertyValueScan {}
+impl std::iter::FusedIterator for PropertyValueScan<'_> {}
 
-pub(crate) fn reconstruct_property_value(
-    records: fjall::Iter,
+pub(crate) fn reconstruct_property_value<'a>(
+    records: Box<dyn KvIter + 'a>,
     limits: PropertyValueChainLimits,
 ) -> Result<Option<(PropertyKey, ReconstructedPropertyValue)>, PropertyValueRecordError> {
     let mut scan = PropertyValueScan::new(records, limits);
@@ -667,19 +667,52 @@ mod tests {
         PropertyKey::new(&Obj::mk_id(42), Uuid::from_u128(0x1234))
     }
 
-    fn scan_partition() -> (tempfile::TempDir, fjall::Database, fjall::Keyspace) {
+    fn scan_table() -> (
+        tempfile::TempDir,
+        std::sync::Arc<dyn crate::storage::StorageEngine>,
+        crate::storage::TableId,
+    ) {
         let directory = tempfile::tempdir().unwrap();
-        let db = fjall::Database::builder(directory.path()).open().unwrap();
-        let partition = db
-            .keyspace("values", fjall::KeyspaceCreateOptions::default)
+        let engine = crate::storage::open_engine(directory.path(), None).unwrap();
+        let table = engine
+            .open_table("values", &crate::TableConfig::default())
             .unwrap();
-        (directory, db, partition)
+        (directory, engine, table)
+    }
+
+    fn put_record(
+        engine: &dyn crate::storage::StorageEngine,
+        table: crate::storage::TableId,
+        key: impl Into<ByteView>,
+        value: impl Into<ByteView>,
+    ) {
+        engine
+            .commit(&mut std::iter::once(crate::storage::WriteOp::Put {
+                table,
+                key: key.into(),
+                value: value.into(),
+            }))
+            .unwrap();
+    }
+
+    fn delete_record(
+        engine: &dyn crate::storage::StorageEngine,
+        table: crate::storage::TableId,
+        key: impl Into<ByteView>,
+    ) {
+        engine
+            .commit(&mut std::iter::once(crate::storage::WriteOp::Delete {
+                table,
+                key: key.into(),
+            }))
+            .unwrap();
     }
 
     #[test]
     fn scan_finishes_empty_single_and_multiple_properties_once() {
-        let (_directory, _db, partition) = scan_partition();
-        let mut empty = PropertyValueScan::new(partition.iter(), LIMITS);
+        use crate::storage::KeyRange;
+        let (_directory, engine, table) = scan_table();
+        let mut empty = PropertyValueScan::new(engine.range(table, KeyRange::All).unwrap(), LIMITS);
         assert!(empty.next().is_none());
         assert!(empty.next().is_none());
 
@@ -687,16 +720,23 @@ mod tests {
         let second = PropertyKey::new(&Obj::mk_id(42), Uuid::from_u128(0x1235));
         let mut builder = planus::Builder::new();
         let full = encode_full_record(&mut builder, &v_list(&[v_int(1)]), Timestamp(1)).unwrap();
-        partition
-            .insert(encode_property_value_record_key(&first, 1), full)
-            .unwrap();
+        put_record(
+            engine.as_ref(),
+            table,
+            &encode_property_value_record_key(&first, 1)[..],
+            full,
+        );
         let append =
             encode_list_append_record(&mut builder, &List::mk_list(&[v_int(2)]), Timestamp(2))
                 .unwrap();
-        partition
-            .insert(encode_property_value_record_key(&first, 2), append)
-            .unwrap();
-        let mut single = PropertyValueScan::new(partition.iter(), LIMITS);
+        put_record(
+            engine.as_ref(),
+            table,
+            &encode_property_value_record_key(&first, 2)[..],
+            append,
+        );
+        let mut single =
+            PropertyValueScan::new(engine.range(table, KeyRange::All).unwrap(), LIMITS);
         let (property, value) = single.next().unwrap().unwrap();
         assert_eq!(property, first);
         assert_eq!(value.value, v_list(&[v_int(1), v_int(2)]));
@@ -709,10 +749,13 @@ mod tests {
         assert!(single.next().is_none());
 
         let full = encode_full_record(&mut builder, &v_int(3), Timestamp(3)).unwrap();
-        partition
-            .insert(encode_property_value_record_key(&second, 3), full)
-            .unwrap();
-        let mut scan = PropertyValueScan::new(partition.iter(), LIMITS);
+        put_record(
+            engine.as_ref(),
+            table,
+            &encode_property_value_record_key(&second, 3)[..],
+            full,
+        );
+        let mut scan = PropertyValueScan::new(engine.range(table, KeyRange::All).unwrap(), LIMITS);
         assert_eq!(scan.next().unwrap().unwrap().0, first);
         let (property, value) = scan.next().unwrap().unwrap();
         assert_eq!(property, second);
@@ -724,32 +767,42 @@ mod tests {
 
     #[test]
     fn scan_terminates_after_key_or_pending_record_decode_error() {
-        let (_directory, _db, partition) = scan_partition();
-        partition.insert(b"bad", b"record").unwrap();
-        let mut scan = PropertyValueScan::new(partition.iter(), LIMITS);
+        use crate::storage::KeyRange;
+        let (_directory, engine, table) = scan_table();
+        put_record(engine.as_ref(), table, &b"bad"[..], &b"record"[..]);
+        let mut scan = PropertyValueScan::new(engine.range(table, KeyRange::All).unwrap(), LIMITS);
         assert_eq!(
             scan.next(),
             Some(Err(PropertyValueRecordError::InvalidKeyLength))
         );
         assert!(scan.next().is_none());
         assert!(scan.next().is_none());
-        partition.remove(b"bad").unwrap();
+        delete_record(engine.as_ref(), table, &b"bad"[..]);
 
         let first = holder();
         let second = PropertyKey::new(&Obj::mk_id(42), Uuid::from_u128(0x1235));
         let third = PropertyKey::new(&Obj::mk_id(42), Uuid::from_u128(0x1236));
         let full =
             encode_full_record(&mut planus::Builder::new(), &v_int(1), Timestamp(1)).unwrap();
-        partition
-            .insert(encode_property_value_record_key(&first, 1), full.clone())
-            .unwrap();
-        partition
-            .insert(encode_property_value_record_key(&second, 2), b"bad")
-            .unwrap();
-        partition
-            .insert(encode_property_value_record_key(&third, 3), full)
-            .unwrap();
-        let mut scan = PropertyValueScan::new(partition.iter(), LIMITS);
+        put_record(
+            engine.as_ref(),
+            table,
+            &encode_property_value_record_key(&first, 1)[..],
+            full.clone(),
+        );
+        put_record(
+            engine.as_ref(),
+            table,
+            &encode_property_value_record_key(&second, 2)[..],
+            &b"bad"[..],
+        );
+        put_record(
+            engine.as_ref(),
+            table,
+            &encode_property_value_record_key(&third, 3)[..],
+            full,
+        );
+        let mut scan = PropertyValueScan::new(engine.range(table, KeyRange::All).unwrap(), LIMITS);
         assert_eq!(scan.next().unwrap().unwrap().0, first);
         assert_eq!(
             scan.next(),
