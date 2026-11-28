@@ -122,6 +122,21 @@ impl LoaderInterface for DbWorldState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn add_verb_with_uuid(
+        &mut self,
+        obj: &Obj,
+        uuid: Option<Uuid>,
+        names: &[Symbol],
+        owner: &Obj,
+        flags: BitEnum<VerbFlag>,
+        args: VerbArgsSpec,
+        program: ProgramType,
+    ) -> Result<Uuid, WorldStateError> {
+        self.get_tx_mut()
+            .add_object_verb_with_uuid(obj, uuid, owner, names, program, flags, args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn update_verb(
         &mut self,
         obj: &Obj,
@@ -156,6 +171,21 @@ impl LoaderInterface for DbWorldState {
         self.get_tx_mut()
             .define_property(definer, objid, propname, owner, flags, value)?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn define_property_with_uuid(
+        &mut self,
+        definer: &Obj,
+        objid: &Obj,
+        uuid: Option<Uuid>,
+        propname: Symbol,
+        owner: &Obj,
+        flags: BitEnum<PropFlag>,
+        value: Option<Var>,
+    ) -> Result<Uuid, WorldStateError> {
+        self.get_tx_mut()
+            .define_property_with_uuid(definer, objid, uuid, propname, owner, flags, value)
     }
     fn set_property(
         &mut self,
@@ -246,6 +276,20 @@ impl LoaderInterface for DbWorldState {
 
     fn max_object(&self) -> Result<Obj, WorldStateError> {
         self.get_tx().get_max_object()
+    }
+
+    fn set_max_object(&mut self, max_obj: i32) -> Result<(), WorldStateError> {
+        self.get_tx_mut().set_max_object(max_obj);
+        Ok(())
+    }
+
+    fn set_last_move_at(
+        &mut self,
+        obj: &Obj,
+        source: &Obj,
+        timestamp: i64,
+    ) -> Result<(), WorldStateError> {
+        self.get_tx_mut().set_last_move_at(obj, *source, timestamp)
     }
 
     fn recycle_object(&mut self, obj: &Obj) -> Result<(), WorldStateError> {

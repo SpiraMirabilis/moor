@@ -237,12 +237,14 @@ pub enum Format {
     Textdump,
     /// New-style objdef/dirdump format
     Objdef,
+    /// Server-neutral moo-jsonl v3 interchange format
+    Jsonl,
 }
 
 #[allow(dead_code)]
 #[derive(Parser, Debug, Serialize, Deserialize)]
 pub struct ImportExportArgs {
-    #[arg(short, long, value_name = "import", help = "Path to a textdump or objdef directory to import", value_hint = ValueHint::FilePath)]
+    #[arg(short, long, value_name = "import", help = "Path to a textdump, objdef directory, or JSONL file to import", value_hint = ValueHint::FilePath)]
     pub import: Option<PathBuf>,
 
     #[arg(
@@ -302,6 +304,7 @@ impl ImportExportArgs {
             config.import_format = match import_format {
                 Format::Textdump => ImportFormat::Textdump,
                 Format::Objdef => ImportFormat::Objdef,
+                Format::Jsonl => ImportFormat::Jsonl,
             };
         }
         if let Some(upstream) = &self.git_upstream {

@@ -24,6 +24,7 @@ use moor_var::{Obj, Symbol, Var, program::ProgramType};
 
 /// A verb and its payload as read by a sequential snapshot export.
 pub struct SnapshotExportVerb {
+    pub uuid: Uuid,
     pub names: Vec<Symbol>,
     pub argspec: VerbArgsSpec,
     pub owner: Obj,
@@ -40,6 +41,7 @@ pub struct SnapshotExportObject {
     pub owner: Obj,
     pub location: Obj,
     pub flags: BitEnum<ObjFlag>,
+    pub last_move: Option<Var>,
     pub metadata: Vec<(Symbol, Var)>,
     pub verbs: Vec<SnapshotExportVerb>,
     pub properties: Vec<PropertySnapshot>,
@@ -105,6 +107,9 @@ pub trait SnapshotInterface: Send {
     /// Inherited properties with no local value, permission row, or metadata are omitted.
     fn get_property_snapshots(&self, objid: &Obj)
     -> Result<Vec<PropertySnapshot>, WorldStateError>;
+
+    /// Get the highest allocated numbered object ID from the snapshot's sequence state.
+    fn max_object(&self) -> Result<Obj, WorldStateError>;
 }
 
 /// Interface exposed to be used by the textdump/objdef loader for loading data into the database.
@@ -147,6 +152,19 @@ pub trait LoaderInterface: Send {
         program: ProgramType,
     ) -> Result<(), WorldStateError>;
 
+    /// Add a verb to an object with an optional caller-supplied UUID, returning the assigned UUID.
+    #[allow(clippy::too_many_arguments)]
+    fn add_verb_with_uuid(
+        &mut self,
+        obj: &Obj,
+        uuid: Option<Uuid>,
+        names: &[Symbol],
+        owner: &Obj,
+        flags: BitEnum<VerbFlag>,
+        args: VerbArgsSpec,
+        program: ProgramType,
+    ) -> Result<Uuid, WorldStateError>;
+
     /// Update an existing verb
     #[allow(clippy::too_many_arguments)]
     fn update_verb(
@@ -170,6 +188,19 @@ pub trait LoaderInterface: Send {
         flags: BitEnum<PropFlag>,
         value: Option<Var>,
     ) -> Result<(), WorldStateError>;
+
+    /// Define a property on an object with an optional caller-supplied UUID, returning the assigned UUID.
+    #[allow(clippy::too_many_arguments)]
+    fn define_property_with_uuid(
+        &mut self,
+        definer: &Obj,
+        objid: &Obj,
+        uuid: Option<Uuid>,
+        propname: Symbol,
+        owner: &Obj,
+        flags: BitEnum<PropFlag>,
+        value: Option<Var>,
+    ) -> Result<Uuid, WorldStateError>;
 
     /// Set property attributes and value
     fn set_property(
@@ -221,6 +252,17 @@ pub trait LoaderInterface: Send {
 
     /// Get the highest-numbered object in the database
     fn max_object(&self) -> Result<Obj, WorldStateError>;
+
+    /// Raise the highest allocated numbered object sequence to at least `max_obj`.
+    fn set_max_object(&mut self, max_obj: i32) -> Result<(), WorldStateError>;
+
+    /// Set an object's `last_move` record to an explicit source object and Unix timestamp.
+    fn set_last_move_at(
+        &mut self,
+        obj: &Obj,
+        source: &Obj,
+        timestamp: i64,
+    ) -> Result<(), WorldStateError>;
 
     /// Recycle/destroy an object (no permission checks)
     fn recycle_object(&mut self, obj: &Obj) -> Result<(), WorldStateError>;

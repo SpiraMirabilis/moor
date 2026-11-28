@@ -1,0 +1,32 @@
+[package]
+name = "moor-jsonl"
+version = "2.1.0-dev"
+authors.workspace = true
+categories.workspace = true
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Server-neutral JSONL v3 interchange format reader, writer, importer, and exporter for mooR"
+
+[dependencies]
+moor-common = { path = "../common" }
+moor-compiler = { path = "../compiler" }
+moor-textdump = { path = "../textdump" }
+moor-var = { path = "../var" }
+
+base64.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+moor-db = { path = "../db" }
+moor-objdef = { path = "../objdef" }
+pretty_assertions.workspace = true
+tempfile.workspace = true

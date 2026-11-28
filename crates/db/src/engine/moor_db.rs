@@ -340,6 +340,8 @@ impl MoorDB {
             object_propvalues_table: self.relations.object_propvalues.source().table(),
             object_propflags_table: self.relations.object_propflags.source().table(),
             entity_metadata_table: self.relations.entity_metadata.source().table(),
+            object_last_move_table: self.relations.object_last_move.source().table(),
+            sequences_table: self.sequences_table,
         }))
     }
 

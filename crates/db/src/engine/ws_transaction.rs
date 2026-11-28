@@ -1229,9 +1229,24 @@ impl WorldStateTransaction {
         flags: BitEnum<VerbFlag>,
         args: VerbArgsSpec,
     ) -> Result<(), WorldStateError> {
+        self.add_object_verb_with_uuid(oid, None, owner, names, program, flags, args)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_object_verb_with_uuid(
+        &mut self,
+        oid: &Obj,
+        uuid: Option<Uuid>,
+        owner: &Obj,
+        names: &[Symbol],
+        program: ProgramType,
+        flags: BitEnum<VerbFlag>,
+        args: VerbArgsSpec,
+    ) -> Result<Uuid, WorldStateError> {
         let verbdefs = self.get_verbs(oid)?;
 
-        let uuid = Uuid::new_v4();
+        let uuid = uuid.unwrap_or_else(Uuid::new_v4);
         let verbdef = VerbDef::new(uuid, *oid, *owner, names, flags, args);
 
         let verbdefs = verbdefs.with_added(verbdef);
@@ -1243,7 +1258,7 @@ impl WorldStateTransaction {
         upsert(edit.object_verbs, VerbKey::new(oid, uuid), program)
             .map_err(|e| database_error(&e, format!("Error setting verb binary: {e:?}")))?;
 
-        Ok(())
+        Ok(uuid)
     }
 
     pub fn delete_verb(&mut self, location: &Obj, uuid: Uuid) -> Result<(), WorldStateError> {
@@ -1517,6 +1532,20 @@ impl WorldStateTransaction {
         perms: BitEnum<PropFlag>,
         value: Option<Var>,
     ) -> Result<Uuid, WorldStateError> {
+        self.define_property_with_uuid(definer, location, None, name, owner, perms, value)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn define_property_with_uuid(
+        &mut self,
+        definer: &Obj,
+        location: &Obj,
+        uuid: Option<Uuid>,
+        name: Symbol,
+        owner: &Obj,
+        perms: BitEnum<PropFlag>,
+        value: Option<Var>,
+    ) -> Result<Uuid, WorldStateError> {
         // If the property is already defined at us or above or below us, that's a failure.
         let props = self.get_properties(location)?;
         if props.find_first_named(name).is_some() {
@@ -1550,9 +1579,9 @@ impl WorldStateTransaction {
             }
         }
 
-        // Generate a new property ID. This will get shared all the way down the pipe.
-        // But the key for the actual value is always composite of oid,uuid
-        let u = Uuid::new_v4();
+        // Generate a new property ID (or reuse the supplied UUID). This will get shared all the
+        // way down the pipe. But the key for the actual value is always composite of oid,uuid.
+        let u = uuid.unwrap_or_else(Uuid::new_v4);
 
         let prop = PropDef::new(u, *definer, *location, name);
         {
@@ -2119,13 +2148,22 @@ impl WorldStateTransaction {
     }
 
     pub fn set_last_move(&mut self, obj: &Obj, old_location: Obj) -> Result<(), WorldStateError> {
-        // Create the last_move map with timestamp and source
-        let time_key = Symbol::mk("time");
-        let source_key = Symbol::mk("source");
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
+        self.set_last_move_at(obj, old_location, timestamp)
+    }
+
+    pub fn set_last_move_at(
+        &mut self,
+        obj: &Obj,
+        old_location: Obj,
+        timestamp: i64,
+    ) -> Result<(), WorldStateError> {
+        // Create the last_move map with timestamp and source
+        let time_key = Symbol::mk("time");
+        let source_key = Symbol::mk("source");
 
         let last_move_map = v_map(&[
             (Var::from(time_key.to_string()), Var::from(timestamp)),
@@ -2135,6 +2173,10 @@ impl WorldStateTransaction {
         upsert(&mut self.object_last_move, *obj, last_move_map)
             .map_err(|e| database_error(&e, format!("Error setting last_move: {e:?}")))?;
         Ok(())
+    }
+
+    pub fn set_max_object(&mut self, max_obj: i32) {
+        self.update_sequence_max(SEQUENCE_MAX_OBJECT, i64::from(max_obj));
     }
 
     /// Increment the given sequence, return the new value.

@@ -190,6 +190,8 @@ pub enum ImportFormat {
     Textdump,
     /// The new-style directory based objectdef format.
     Objdef,
+    /// Server-neutral moo-jsonl v3 interchange format.
+    Jsonl,
 }
 
 /// Configuration for database import and checkpoint export.

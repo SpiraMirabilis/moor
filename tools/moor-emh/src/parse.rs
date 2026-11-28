@@ -38,7 +38,6 @@ impl ParsedFlags {
     }
 
     /// Get a boolean flag value (true if present, false if absent)
-    #[cfg(test)]
     pub(crate) fn get_bool(&self, name: &str) -> bool {
         self.flags.contains_key(name)
     }
@@ -57,7 +56,7 @@ impl ParsedFlags {
 /// Parse command arguments into flags and positional args
 /// Supports: --flag, --flag value, --flag=value
 pub(crate) fn parse_flags(args: &str) -> ParsedFlags {
-    const VALUE_FLAGS: &[&str] = &["file", "constants", "as"];
+    const VALUE_FLAGS: &[&str] = &["file", "constants", "as", "format"];
 
     let mut result = ParsedFlags::default();
     let mut tokens: Vec<String> = Vec::new();

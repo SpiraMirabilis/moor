@@ -162,10 +162,9 @@ impl<'a> Unparse<'a> {
         write_literal_objsub(value, name_subs, indent_depth, writer)
     }
 
-    fn write_lambda_literal<W: std::fmt::Write>(
+    fn write_lambda_source<W: std::fmt::Write>(
         &self,
         lambda: &Lambda,
-        indent_depth: usize,
         writer: &mut W,
     ) -> Result<(), DecompileError> {
         let is_simple_expr = self.tree.stmts.len() == 1
@@ -230,6 +229,16 @@ impl<'a> Unparse<'a> {
             self.write_lambda_body_inline(statements, writer)?;
             write!(writer, "endfn")?;
         }
+        Ok(())
+    }
+
+    fn write_lambda_literal<W: std::fmt::Write>(
+        &self,
+        lambda: &Lambda,
+        indent_depth: usize,
+        writer: &mut W,
+    ) -> Result<(), DecompileError> {
+        self.write_lambda_source(lambda, writer)?;
 
         let mut wrote_metadata = false;
         if !lambda.0.captured_env.is_empty() {
@@ -319,6 +328,22 @@ pub fn unparse_objsub(
     let mut buffer = String::new();
     unparse.unparse_stmts(&tree.stmts, &mut buffer, 0)?;
     Ok(buffer.lines().map(|s| s.to_string()).collect())
+}
+
+/// Unparse only the lambda expression source (`{params} => expr` or `fn (params) ... endfn`),
+/// without objdef `with captured ... self ...` metadata.
+pub fn unparse_lambda_source(
+    lambda: &Lambda,
+    names: Option<&HashMap<Obj, String>>,
+) -> Result<String, DecompileError> {
+    let decompiled_tree = crate::decompile::program_to_tree(&lambda.0.body)?;
+    let unparse = match names {
+        Some(names) => Unparse::new_objsub(&decompiled_tree, false, true, names),
+        None => Unparse::new(&decompiled_tree, false, true),
+    };
+    let mut buffer = String::new();
+    unparse.write_lambda_source(lambda, &mut buffer)?;
+    Ok(buffer)
 }
 
 /// Render program structure with numbered placeholders and a separate literal table.
@@ -471,7 +496,7 @@ pub fn write_literal<W: std::fmt::Write>(v: &Var, writer: &mut W) -> Result<(), 
         }
         Variant::Flyweight(fl) => {
             write!(writer, "<")?;
-            write!(writer, "{}", fl.delegate().to_literal())?;
+            write!(writer, "{}", fl.delegate())?;
             let slots = fl.slots_storage();
             if !slots.is_empty() {
                 for (k, v) in slots.iter() {
@@ -500,7 +525,7 @@ pub fn write_literal<W: std::fmt::Write>(v: &Var, writer: &mut W) -> Result<(), 
         Variant::Lambda(l) => {
             use crate::decompile;
 
-            let decompiled_tree = decompile::program_to_tree(&l.0.body).unwrap();
+            let decompiled_tree = decompile::program_to_tree(&l.0.body)?;
             let temp_unparse = Unparse::new(&decompiled_tree, false, true);
             temp_unparse.write_lambda_literal(l, 0, writer)?;
         }
@@ -641,7 +666,7 @@ pub fn write_literal_objsub<W: std::fmt::Write>(
         Variant::Lambda(l) => {
             use crate::decompile;
 
-            let decompiled_tree = decompile::program_to_tree(&l.0.body).unwrap();
+            let decompiled_tree = decompile::program_to_tree(&l.0.body)?;
             let temp_unparse = Unparse::new_objsub(&decompiled_tree, false, true, name_subs);
             temp_unparse.write_lambda_literal(l, indent_depth, writer)?;
         }

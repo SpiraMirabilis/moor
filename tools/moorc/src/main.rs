@@ -19,7 +19,7 @@ mod testrun;
 
 use crate::{feature_args::FeatureArgs, testrun::run_test};
 use clap::Parser;
-use clap_derive::Parser;
+use clap_derive::{Parser, ValueEnum};
 use eyre::{bail, eyre};
 use moor_common::{
     build,
@@ -29,6 +29,10 @@ use moor_common::{
 };
 use moor_compiler::emit_compile_error;
 use moor_db::{Database, DatabaseConfig, TxDB};
+use moor_jsonl::{
+    JsonlExportOptions, JsonlImportOptions, TextdumpToJsonlOptions, UnsupportedPolicy,
+    convert_textdump_to_jsonl_path, export_snapshot_to_path, import_jsonl_path,
+};
 use moor_kernel::{
     SchedulerClient,
     config::{Config, FeaturesConfig, RuntimeConfig},
@@ -57,6 +61,22 @@ static VERSION_STRING: LazyLock<String> = LazyLock::new(|| {
         moor_common::build::short_commit()
     )
 });
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum JsonlUnsupportedArg {
+    #[default]
+    Fail,
+    Substitute,
+}
+
+impl From<JsonlUnsupportedArg> for UnsupportedPolicy {
+    fn from(value: JsonlUnsupportedArg) -> Self {
+        match value {
+            JsonlUnsupportedArg::Fail => UnsupportedPolicy::Fail,
+            JsonlUnsupportedArg::Substitute => UnsupportedPolicy::Substitute,
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(version = VERSION_STRING.as_str())]
 pub struct Args {
@@ -71,6 +91,32 @@ pub struct Args {
         help = "If set, output form should be an 'objdef' style directory written to this path."
     )]
     out_objdef_dir: Option<PathBuf>,
+
+    #[clap(
+        long,
+        help = "If set, the source to compile lives in a moo-jsonl v3 file (.jsonl or .jsonl.gz)."
+    )]
+    src_jsonl: Option<PathBuf>,
+
+    #[clap(
+        long,
+        help = "If set, export the world database in moo-jsonl v3 format to this file path (append .gz for gzip)."
+    )]
+    out_jsonl: Option<PathBuf>,
+
+    #[clap(
+        long,
+        value_enum,
+        default_value_t = JsonlUnsupportedArg::Fail,
+        help = "Policy for unsupported JSONL features on import (fail or substitute)."
+    )]
+    jsonl_on_unsupported: JsonlUnsupportedArg,
+
+    #[clap(
+        long,
+        help = "Convert --src-textdump directly to --out-jsonl without compiling or opening a database."
+    )]
+    direct_convert: bool,
 
     /// Include accepted program baselines in objdef output. Disable for source exports.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -365,14 +411,36 @@ fn main() -> Result<(), eyre::Report> {
     let commit = build::short_commit();
     info!("mooRc {version}+{commit}");
 
-    // Valid argument scenarios require 1 src and 1 out, no more.
-    if args.src_objdef_dir.is_some() && args.src_textdump.is_some() {
-        error!("Cannot specify both src-objdef-dir and src-textdump");
+    // Valid argument scenarios require exactly 1 src.
+    let src_count = usize::from(args.src_objdef_dir.is_some())
+        + usize::from(args.src_textdump.is_some())
+        + usize::from(args.src_jsonl.is_some());
+    if src_count > 1 {
+        error!("Cannot specify more than one of --src-objdef-dir, --src-textdump, and --src-jsonl");
         std::process::exit(1);
     }
-    if args.src_objdef_dir.is_none() && args.src_textdump.is_none() {
-        error!("Must specify either src-objdef_dir or src-textdump");
+    if src_count == 0 {
+        error!("Must specify one of --src-objdef-dir, --src-textdump, or --src-jsonl");
         std::process::exit(1);
+    }
+
+    if args.direct_convert {
+        let (Some(src_textdump), Some(out_jsonl)) = (&args.src_textdump, &args.out_jsonl) else {
+            bail!("--direct-convert requires both --src-textdump and --out-jsonl");
+        };
+        let start = std::time::Instant::now();
+        let stats = convert_textdump_to_jsonl_path(
+            src_textdump,
+            out_jsonl,
+            &TextdumpToJsonlOptions::default(),
+        )?;
+        info!(
+            elapsed = ?start.elapsed(),
+            ?stats,
+            path = %out_jsonl.display(),
+            "Converted textdump directly to JSONL"
+        );
+        return Ok(());
     }
 
     if (args.git_upstream.is_some() || args.baseline_objdef_dir.is_some())
@@ -502,14 +570,56 @@ fn main() -> Result<(), eyre::Report> {
         } else {
             info!("Object loader requested rollback (dry-run).")
         }
+    } else if let Some(jsonl_path) = args.src_jsonl {
+        let start = std::time::Instant::now();
+        let options = JsonlImportOptions {
+            on_unsupported: args.jsonl_on_unsupported.into(),
+            continue_on_compile_errors: args.continue_on_errors,
+            allow_native_verbs: true,
+            bool_type: features.bool_type,
+            anonymous_objects: features.anonymous_objects,
+            custom_errors: features.custom_errors,
+            compile_options: make_compile_options(),
+        };
+        let report = import_jsonl_path(loader_interface.as_mut(), &jsonl_path, &options)?;
+        info!(
+            "Loaded JSONL in {:?}: {} objects ({} anonymous), {} verbs, {} properties, {} overrides (substitutions: {:?})",
+            start.elapsed(),
+            report.objects,
+            report.anonymous_objects,
+            report.verbs,
+            report.properties,
+            report.overrides,
+            report.substitutions
+        );
+        loader_interface
+            .commit()
+            .expect("Failure to commit loaded database...");
+        info!("Committed. Total time: {:?}", start.elapsed());
     }
 
     info!(
-        "Database loaded. out_objdef_dir?: {:?} test_files?: {:?} run_tests?: {:?}",
-        args.out_objdef_dir, args.test_files, args.run_tests
+        "Database loaded. out_objdef_dir?: {:?} out_jsonl?: {:?} test_files?: {:?} run_tests?: {:?}",
+        args.out_objdef_dir, args.out_jsonl, args.test_files, args.run_tests
     );
 
     // Dump phase.
+    if let Some(jsonl_out_path) = args.out_jsonl {
+        let snapshot = database.create_snapshot().map_err(|e| {
+            eyre!(
+                "Unable to create database snapshot for {}: {e}",
+                db_path.display()
+            )
+        })?;
+        let options = JsonlExportOptions {
+            server_version: build::PKG_VERSION.to_string(),
+            include_uuids: true,
+            gzip: None,
+        };
+        let stats = export_snapshot_to_path(snapshot.as_ref(), &jsonl_out_path, &options)?;
+        info!(?jsonl_out_path, ?stats, "JSONL export written.");
+    }
+
     if let Some(dirdump_path) = args.out_objdef_dir {
         let Some(output_name) = dirdump_path.file_name() else {
             bail!("Objdef output path must name a directory");

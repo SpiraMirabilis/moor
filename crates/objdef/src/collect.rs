@@ -114,6 +114,7 @@ fn collect_attributes(
         owner: world.owner_of(&object)?,
         location: world.location_of(permissions, &object)?,
         flags: world.flags_of(&object)?,
+        last_move: None,
         metadata,
         verbs: Vec::new(),
         properties: Vec::new(),
@@ -121,6 +122,7 @@ fn collect_attributes(
     for verb in world.verbs(permissions, &object)?.iter() {
         let (program, verb) = world.retrieve_verb(permissions, &object, verb.uuid())?;
         record.verbs.push(SnapshotExportVerb {
+            uuid: verb.uuid(),
             names: verb.names().to_vec(),
             argspec: verb.args(),
             owner: verb.owner(),

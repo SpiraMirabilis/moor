@@ -4357,6 +4357,7 @@ dependencies = [
  "moor-common",
  "moor-compiler",
  "moor-db",
+ "moor-jsonl",
  "moor-kernel",
  "moor-objdef",
  "moor-runtime-api",
@@ -4431,6 +4432,7 @@ dependencies = [
  "moor-common",
  "moor-compiler",
  "moor-db",
+ "moor-jsonl",
  "moor-kernel",
  "moor-objdef",
  "moor-var",
@@ -4485,6 +4487,27 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "moor-jsonl"
+version = "2.1.0-dev"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "moor-common",
+ "moor-compiler",
+ "moor-db",
+ "moor-objdef",
+ "moor-textdump",
+ "moor-var",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
  "tracing",
  "uuid",
 ]
@@ -4875,6 +4898,7 @@ dependencies = [
  "moor-common",
  "moor-compiler",
  "moor-db",
+ "moor-jsonl",
  "moor-kernel",
  "moor-moot",
  "moor-objdef",

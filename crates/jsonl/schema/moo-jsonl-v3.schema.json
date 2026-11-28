@@ -1,0 +1,355 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://moor.timbran.org/schemas/moo-jsonl-v3.schema.json",
+  "title": "moo-jsonl v3 record",
+  "description": "Schema for a single line (record) in a moo-jsonl v3 file.",
+  "oneOf": [
+    { "$ref": "#/$defs/headerRecord" },
+    { "$ref": "#/$defs/objectRecord" },
+    { "$ref": "#/$defs/runtimeRecord" },
+    { "$ref": "#/$defs/endRecord" }
+  ],
+  "$defs": {
+    "objRef": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["obj"],
+          "additionalProperties": false,
+          "properties": {
+            "obj": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["uuobj"],
+          "additionalProperties": false,
+          "properties": {
+            "uuobj": { "type": "string", "pattern": "^[0-3][0-9A-Fa-f]{5}-[0-9A-Fa-f]{10}$" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["anon"],
+          "additionalProperties": false,
+          "properties": {
+            "anon": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "value": {
+      "oneOf": [
+        { "type": "integer" },
+        { "type": "string" },
+        { "type": "boolean" },
+        { "type": "array", "items": { "$ref": "#/$defs/value" } },
+        { "$ref": "#/$defs/objRef" },
+        {
+          "type": "object",
+          "required": ["float"],
+          "additionalProperties": false,
+          "properties": { "float": { "type": "number" } }
+        },
+        {
+          "type": "object",
+          "required": ["err"],
+          "additionalProperties": false,
+          "properties": {
+            "err": {
+              "oneOf": [
+                { "type": "string", "minLength": 1 },
+                {
+                  "type": "object",
+                  "required": ["name"],
+                  "properties": {
+                    "name": { "type": "string", "minLength": 1 },
+                    "msg": { "type": ["string", "null"] },
+                    "value": { "$ref": "#/$defs/value" }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["map"],
+          "additionalProperties": false,
+          "properties": {
+            "map": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "prefixItems": [
+                  { "$ref": "#/$defs/value" },
+                  { "$ref": "#/$defs/value" }
+                ],
+                "minItems": 2,
+                "maxItems": 2
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["bytes"],
+          "additionalProperties": false,
+          "properties": { "bytes": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "required": ["sym"],
+          "additionalProperties": false,
+          "properties": { "sym": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "required": ["flyweight"],
+          "additionalProperties": false,
+          "properties": {
+            "flyweight": {
+              "type": "object",
+              "required": ["delegate", "slots", "contents"],
+              "properties": {
+                "delegate": { "$ref": "#/$defs/objRef" },
+                "slots": {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "prefixItems": [
+                      { "type": "string" },
+                      { "$ref": "#/$defs/value" }
+                    ],
+                    "minItems": 2,
+                    "maxItems": 2
+                  }
+                },
+                "contents": {
+                  "type": "array",
+                  "items": { "$ref": "#/$defs/value" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["lambda"],
+          "additionalProperties": false,
+          "properties": {
+            "lambda": {
+              "type": "object",
+              "required": ["source"],
+              "properties": {
+                "source": { "type": "string" },
+                "captured": {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "prefixItems": [
+                        { "type": "string" },
+                        { "$ref": "#/$defs/value" }
+                      ],
+                      "minItems": 2,
+                      "maxItems": 2
+                    }
+                  }
+                },
+                "self_var": { "type": ["string", "null"] }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["waif"],
+          "additionalProperties": false,
+          "properties": { "waif": { "type": "object" } }
+        },
+        {
+          "type": "object",
+          "required": ["color"],
+          "additionalProperties": false,
+          "properties": { "color": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "required": ["none"],
+          "additionalProperties": false,
+          "properties": { "none": { "const": true } }
+        }
+      ]
+    },
+    "metadataMap": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/value" }
+    },
+    "argSpec": {
+      "type": "string",
+      "enum": ["this", "any", "none"]
+    },
+    "headerRecord": {
+      "type": "object",
+      "required": ["t", "format", "version", "source", "features", "max_object", "players"],
+      "properties": {
+        "t": { "const": "header" },
+        "format": { "const": "moo-jsonl" },
+        "version": { "const": 3 },
+        "source": {
+          "type": "object",
+          "required": ["server", "version", "dialect"],
+          "properties": {
+            "server": { "type": "string" },
+            "version": { "type": "string" },
+            "dialect": { "type": "string" }
+          }
+        },
+        "features": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "max_object": { "type": "integer", "minimum": -1, "maximum": 2147483647 },
+        "players": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/objRef" }
+        }
+      }
+    },
+    "objectRecord": {
+      "type": "object",
+      "required": ["t", "id", "name", "flags", "owner", "location", "parents", "verbs", "properties", "overrides"],
+      "properties": {
+        "t": { "const": "object" },
+        "id": { "$ref": "#/$defs/objRef" },
+        "name": { "type": "string" },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["player", "programmer", "wizard", "read", "write", "fertile"]
+          }
+        },
+        "owner": { "$ref": "#/$defs/objRef" },
+        "location": { "$ref": "#/$defs/objRef" },
+        "parents": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/objRef" }
+        },
+        "last_move": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["source", "time"],
+              "properties": {
+                "source": { "$ref": "#/$defs/objRef" },
+                "time": { "type": "integer" }
+              }
+            }
+          ]
+        },
+        "metadata": { "$ref": "#/$defs/metadataMap" },
+        "verbs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["names", "owner", "perms", "args", "prep"],
+            "properties": {
+              "uuid": { "type": ["string", "null"] },
+              "names": { "type": "array", "items": { "type": "string" } },
+              "owner": { "$ref": "#/$defs/objRef" },
+              "perms": { "type": "string", "pattern": "^[rwxd]*$" },
+              "args": {
+                "type": "array",
+                "prefixItems": [
+                  { "$ref": "#/$defs/argSpec" },
+                  { "$ref": "#/$defs/argSpec" }
+                ],
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "prep": { "type": "string" },
+              "code": {
+                "oneOf": [
+                  { "type": "null" },
+                  { "type": "array", "items": { "type": "string" } }
+                ]
+              },
+              "code_form": {
+                "oneOf": [
+                  { "type": "null" },
+                  { "type": "string", "enum": ["source", "listing"] }
+                ]
+              },
+              "native": {
+                "oneOf": [
+                  { "type": "null" },
+                  {
+                    "type": "object",
+                    "required": ["library", "function"],
+                    "properties": {
+                      "library": { "type": "string" },
+                      "function": { "type": "string" }
+                    }
+                  }
+                ]
+              },
+              "metadata": { "$ref": "#/$defs/metadataMap" }
+            }
+          }
+        },
+        "properties": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "owner", "perms"],
+            "properties": {
+              "uuid": { "type": ["string", "null"] },
+              "name": { "type": "string" },
+              "owner": { "$ref": "#/$defs/objRef" },
+              "perms": { "type": "string", "pattern": "^[rwco]*$" },
+              "value": { "$ref": "#/$defs/value" },
+              "metadata": { "$ref": "#/$defs/metadataMap" }
+            }
+          }
+        },
+        "overrides": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["definer", "name"],
+            "properties": {
+              "definer": { "$ref": "#/$defs/objRef" },
+              "name": { "type": "string" },
+              "owner": { "$ref": "#/$defs/objRef" },
+              "perms": { "type": "string", "pattern": "^[rwco]*$" },
+              "value": { "$ref": "#/$defs/value" },
+              "metadata": { "$ref": "#/$defs/metadataMap" }
+            }
+          }
+        }
+      }
+    },
+    "runtimeRecord": {
+      "type": "object",
+      "required": ["t", "server", "version", "data"],
+      "properties": {
+        "t": { "const": "runtime" },
+        "server": { "type": "string" },
+        "version": { "type": "string" },
+        "data": {}
+      }
+    },
+    "endRecord": {
+      "type": "object",
+      "required": ["t", "objects"],
+      "properties": {
+        "t": { "const": "end" },
+        "objects": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

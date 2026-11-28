@@ -263,12 +263,14 @@ pub fn collect_object(
         owner: attrs.owner().unwrap_or(NOTHING),
         location: attrs.location().unwrap_or(NOTHING),
         flags: attrs.flags(),
+        last_move: None,
         metadata: loader.get_object_metadata(o)?,
         verbs: Vec::new(),
         properties: loader.get_property_snapshots(o)?,
     };
     for verb in loader.get_object_verbs(o)?.iter() {
         object.verbs.push(SnapshotExportVerb {
+            uuid: verb.uuid(),
             names: verb.names().to_vec(),
             argspec: verb.args(),
             owner: verb.owner(),
