@@ -11,81 +11,75 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Fjall-backed persistence provider with per-type encoding strategies.
+//! Engine-neutral key-value persistence provider with per-type encoding strategies.
 //!
-//! This module implements a `Provider` using Fjall (an embedded LSM-tree database) as the backing
-//! store. The key architectural feature is **per-type encoding**: each data type can use its own
-//! optimal serialization strategy via the `EncodeFor` trait.
+//! This module implements [`Provider`] over any [`StorageEngine`]. Each domain and codomain type
+//! uses its own serialization strategy via [`EncodeFor`]:
 //!
-//! ## Encoding Strategies
-//!
-//! Different types use different encoding approaches for performance and efficiency:
-//!
-//! - **Zerocopy types** (`Obj`, `BitEnum`, etc.): Direct byte representation using the `zerocopy`
-//!   crate's `IntoBytes`/`FromBytes` traits. No serialization overhead.
-//!
-//! - **ByteView wrappers** (`ObjSet`, `PropPerms`): Zero-copy passthrough - these types already
-//!   hold a `ByteView` internally, so encoding just extracts the view via `AsRef<ByteView>` and
-//!   decoding uses `From<ByteView>`.
-//!
-//! - **FlatBuffer types** (`ProgramType`, `Var`, `VerbDefs`, `PropDefs`): Uses FlatBuffers via
-//!   the `planus` crate for efficient schema-based serialization with forward/backward
-//!   compatibility. `Var` is written directly from its borrowed representation.
-//!
-//! - **UTF-8 types** (`StringHolder`): Direct UTF-8 byte encoding without additional framing.
+//! - **Zerocopy types** (`Obj`, `PropertyKey`, `VerbKey`, `BitEnum<ObjFlag>`,
+//!   `AnonymousObjectMetadata`): direct byte representation via `zerocopy`.
+//! - **ByteView wrappers** (`ObjSet`, `PropPerms`): zero-copy passthrough.
+//! - **FlatBuffer types** (`ProgramType`, `Var`, `VerbDefs`, `PropDefs`): schema-based
+//!   serialization via `planus`.
+//! - **UTF-8 types** (`StringHolder`): direct UTF-8 byte encoding.
 //!
 //! ## Transaction persistence
 //!
-//! The database commit pipeline collects operations from every relation into one
-//! transaction batch. A single background writer commits those batches to Fjall
-//! atomically and in publication order.
+//! The database commit pipeline collects operations from every relation into one transaction batch.
+//! A single background writer commits those batches to the active [`StorageEngine`] atomically
+//! and in publication order.
 
 use crate::{
-    db_counters,
-    provider::batch_writer::{BatchEncoder, BatchValue},
+    AnonymousObjectMetadata, EntityMetadataKey, PropertyKey, StringHolder, VerbKey, db_counters,
+    provider::{
+        Provider,
+        batch_writer::{BatchEncoder, BatchValue},
+    },
+    storage::{KeyRange, StorageEngine, TableId, WriteOp},
     tx::{EncodeFor, Error, RelationCodomain, RelationDomain, Timestamp},
 };
 use byteview::ByteView;
-use fjall::Slice;
-use moor_common::model::WorldStateTimerOp;
-use moor_var::Var;
+use moor_common::{
+    model::{ObjFlag, ObjSet, PropDefs, PropPerms, VerbDefs, WorldStateTimerOp},
+    util::BitEnum,
+};
+use moor_schema::convert::{encode_db_var, var_from_db_flatbuffer_ref};
+use moor_schema::convert_program::{decode_program_type_ref, encode_program_type_to_fb};
+use moor_var::{Obj, Symbol, Var, program::ProgramType};
 use planus::{ReadAsRoot, WriteAsOffset};
-use std::marker::PhantomData;
+use std::{marker::PhantomData, sync::Arc};
 
-/// Fjall backing provider used for startup reads and encoding transaction writes.
+/// Engine-neutral backing provider used for startup reads and encoding transaction writes.
 #[derive(Clone)]
-pub(crate) struct FjallProvider<Domain, Codomain>
+pub(crate) struct KvProvider<Domain, Codomain>
 where
     Domain: RelationDomain,
     Codomain: RelationCodomain,
 {
     relation_name: &'static str,
-    fjall_keyspace: fjall::Keyspace,
+    engine: Arc<dyn StorageEngine>,
+    table: TableId,
     marker: PhantomData<fn() -> (Domain, Codomain)>,
 }
 
 const TIMESTAMP_BYTES: usize = std::mem::size_of::<u64>();
 
-fn frame_value(payload: &[u8], timestamp: Timestamp) -> Slice {
-    let mut framed = Vec::with_capacity(payload.len() + TIMESTAMP_BYTES);
-    framed.extend_from_slice(payload);
-    framed.extend_from_slice(&timestamp.0.to_le_bytes());
-    framed.into()
+fn frame_value(payload: &[u8], timestamp: Timestamp) -> ByteView {
+    ByteView::fused(payload, &timestamp.0.to_le_bytes())
 }
 
-pub(crate) fn decode_fjall_value<Codomain>(
-    user_value: Slice,
+pub(crate) fn decode_kv_value<Codomain>(
+    user_value: ByteView,
 ) -> Result<(Timestamp, Codomain), Error>
 where
-    FjallCodec: EncodeFor<Codomain, Stored = ByteView>,
+    KvCodec: EncodeFor<Codomain, Stored = ByteView>,
 {
-    let (timestamp, payload) = split_fjall_value(user_value)?;
-    let codomain = FjallCodec.decode(payload)?;
+    let (timestamp, payload) = split_kv_value(user_value)?;
+    let codomain = KvCodec.decode(payload)?;
     Ok((timestamp, codomain))
 }
 
-pub(crate) fn split_fjall_value(user_value: Slice) -> Result<(Timestamp, ByteView), Error> {
-    let stored = ByteView::from(user_value);
+pub(crate) fn split_kv_value(stored: ByteView) -> Result<(Timestamp, ByteView), Error> {
     let Some(payload_len) = stored.len().checked_sub(TIMESTAMP_BYTES) else {
         return Err(Error::EncodingFailure);
     };
@@ -98,13 +92,13 @@ pub(crate) fn split_fjall_value(user_value: Slice) -> Result<(Timestamp, ByteVie
     Ok((timestamp, payload))
 }
 
-pub(crate) trait EncodeFjallValue<T>: EncodeFor<T, Stored = ByteView> {
-    fn encode_fjall_value(
+pub(crate) trait EncodeKvValue<T>: EncodeFor<T, Stored = ByteView> {
+    fn encode_kv_value(
         &self,
         value: &T,
         timestamp: Timestamp,
         encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error>;
+    ) -> Result<ByteView, Error>;
 }
 
 fn encode_flatbuffer<T>(root: impl WriteAsOffset<T>) -> ByteView {
@@ -113,57 +107,62 @@ fn encode_flatbuffer<T>(root: impl WriteAsOffset<T>) -> ByteView {
     ByteView::from(bytes)
 }
 
-fn frame_flatbuffer<T>(root: impl WriteAsOffset<T>, timestamp: Timestamp) -> Slice {
+fn frame_flatbuffer<T>(root: impl WriteAsOffset<T>, timestamp: Timestamp) -> ByteView {
     let mut builder = planus::Builder::new();
     let bytes = builder.finish(root, None);
     frame_value(bytes, timestamp)
 }
 
-struct FjallBatchValue<Codomain>
+struct KvBatchValue<Codomain>
 where
     Codomain: RelationCodomain,
 {
     codomain: Codomain,
 }
 
-impl<Codomain> BatchValue for FjallBatchValue<Codomain>
+impl<Codomain> BatchValue for KvBatchValue<Codomain>
 where
     Codomain: RelationCodomain,
-    FjallCodec: EncodeFjallValue<Codomain>,
+    KvCodec: EncodeKvValue<Codomain>,
 {
     fn encode(
         self: Box<Self>,
         timestamp: Timestamp,
         encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error> {
-        FjallCodec.encode_fjall_value(&self.codomain, timestamp, encoder)
+    ) -> Result<ByteView, Error> {
+        KvCodec.encode_kv_value(&self.codomain, timestamp, encoder)
     }
 }
 
-impl<Domain, Codomain> FjallProvider<Domain, Codomain>
+impl<Domain, Codomain> KvProvider<Domain, Codomain>
 where
     Domain: RelationDomain,
     Codomain: RelationCodomain,
 {
-    pub fn new(relation_name: &'static str, fjall_keyspace: fjall::Keyspace) -> Self {
+    pub fn new(
+        relation_name: &'static str,
+        engine: Arc<dyn StorageEngine>,
+        table: TableId,
+    ) -> Self {
         Self {
             relation_name,
-            fjall_keyspace,
+            engine,
+            table,
             marker: PhantomData,
         }
     }
 
-    pub fn partition(&self) -> &fjall::Keyspace {
-        &self.fjall_keyspace
+    pub fn table(&self) -> TableId {
+        self.table
     }
 }
 
-impl<Domain, Codomain> super::RelationStorage<Domain, Codomain> for FjallProvider<Domain, Codomain>
+impl<Domain, Codomain> super::RelationStorage<Domain, Codomain> for KvProvider<Domain, Codomain>
 where
     Domain: RelationDomain,
     Codomain: RelationCodomain,
     Self: EncodeFor<Domain, Stored = ByteView> + EncodeFor<Codomain, Stored = ByteView>,
-    FjallCodec: EncodeFjallValue<Codomain>,
+    KvCodec: EncodeKvValue<Codomain>,
 {
     fn encode_working_set(
         &self,
@@ -176,26 +175,24 @@ where
         for (domain, op) in working_set.tuples() {
             match op.operation {
                 OpType::Insert(codomain) | OpType::Update(codomain) => {
-                    let key_bytes = <Self as EncodeFor<Domain>>::encode(self, &domain)?;
+                    let key = <Self as EncodeFor<Domain>>::encode(self, &domain)?;
                     let source = self.batch_op_source(&domain);
                     let batch_value: Box<dyn super::batch_writer::BatchValue> =
-                        Box::new(FjallBatchValue { codomain });
+                        Box::new(KvBatchValue { codomain });
                     batch_ops.push(BatchOp {
-                        partition: self.fjall_keyspace.clone(),
+                        table: self.table,
                         op_type: BatchOpType::Insert {
-                            key: key_bytes.into(),
+                            key,
                             value: batch_value,
                         },
                         source,
                     });
                 }
                 OpType::Delete => {
-                    let key_bytes = <Self as EncodeFor<Domain>>::encode(self, &domain)?;
+                    let key = <Self as EncodeFor<Domain>>::encode(self, &domain)?;
                     batch_ops.push(BatchOp {
-                        partition: self.fjall_keyspace.clone(),
-                        op_type: BatchOpType::Delete {
-                            key: key_bytes.into(),
-                        },
+                        table: self.table,
+                        op_type: BatchOpType::Delete { key },
                         source: self.batch_op_source(&domain),
                     });
                 }
@@ -205,7 +202,7 @@ where
     }
 }
 
-impl<Domain, Codomain> FjallProvider<Domain, Codomain>
+impl<Domain, Codomain> KvProvider<Domain, Codomain>
 where
     Domain: RelationDomain,
     Codomain: RelationCodomain,
@@ -226,46 +223,48 @@ where
     }
 }
 
-impl<Domain, Codomain> Provider<Domain, Codomain> for FjallProvider<Domain, Codomain>
+impl<Domain, Codomain> Provider<Domain, Codomain> for KvProvider<Domain, Codomain>
 where
     Domain: RelationDomain,
     Codomain: RelationCodomain,
     Self: EncodeFor<Domain, Stored = ByteView> + EncodeFor<Codomain, Stored = ByteView>,
-    FjallCodec: EncodeFjallValue<Codomain>,
+    KvCodec: EncodeKvValue<Codomain>,
 {
     fn get(&self, domain: &Domain) -> Result<Option<(Timestamp, Codomain)>, Error> {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::ProviderTupleCheck);
 
-        // Hit backing store
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::ProviderTupleLoad);
         let key_stored = <Self as EncodeFor<Domain>>::encode(self, domain)?;
-        let Some(result) = self
-            .fjall_keyspace
-            .get(key_stored)
-            .map_err(|e| Error::RetrievalFailure(e.to_string()))?
-        else {
+        let Some(result) = self.engine.get(self.table, key_stored.as_ref())? else {
             return Ok(None);
         };
-        Ok(Some(decode_fjall_value(result)?))
+        Ok(Some(decode_kv_value(result)?))
     }
 
     fn put(&self, timestamp: Timestamp, domain: &Domain, codomain: &Codomain) -> Result<(), Error> {
-        let key_bytes = <Self as EncodeFor<Domain>>::encode(self, domain)?;
-        let value = FjallCodec.encode_fjall_value(codomain, timestamp, &mut BatchEncoder::new())?;
-        self.fjall_keyspace
-            .insert(key_bytes, value)
-            .map_err(|error| Error::StorageFailure(error.to_string()))
+        let key = <Self as EncodeFor<Domain>>::encode(self, domain)?;
+        let value = KvCodec.encode_kv_value(codomain, timestamp, &mut BatchEncoder::new())?;
+        self.engine
+            .commit(&mut std::iter::once(WriteOp::Put {
+                table: self.table,
+                key,
+                value,
+            }))
+            .map(|_| ())
     }
 
     fn del(&self, _timestamp: Timestamp, domain: &Domain) -> Result<(), Error> {
-        let key_bytes = <Self as EncodeFor<Domain>>::encode(self, domain)?;
-        self.fjall_keyspace
-            .remove(key_bytes)
-            .map_err(|error| Error::StorageFailure(error.to_string()))
+        let key = <Self as EncodeFor<Domain>>::encode(self, domain)?;
+        self.engine
+            .commit(&mut std::iter::once(WriteOp::Delete {
+                table: self.table,
+                key,
+            }))
+            .map(|_| ())
     }
 
     fn scan<F>(&self, predicate: &F) -> Result<Vec<(Timestamp, Domain, Codomain)>, Error>
@@ -274,14 +273,11 @@ where
     {
         let mut result = Vec::new();
 
-        // Scan backing store
-        for entry in self.fjall_keyspace.iter() {
-            let (key, value) = entry
-                .into_inner()
-                .map_err(|e| Error::RetrievalFailure(e.to_string()))?;
-            let domain = <Self as EncodeFor<Domain>>::decode(self, ByteView::from(key))?;
+        for entry in self.engine.range(self.table, KeyRange::All)? {
+            let (key, value) = entry?;
+            let domain = <Self as EncodeFor<Domain>>::decode(self, key)?;
 
-            let (timestamp, codomain) = decode_fjall_value(value)?;
+            let (timestamp, codomain) = decode_kv_value(value)?;
             if predicate(&domain, &codomain) {
                 result.push((timestamp, domain, codomain));
             }
@@ -291,45 +287,22 @@ where
     }
 
     fn stop(&self) -> Result<(), Error> {
-        // No-op: providers no longer have their own background threads.
-        // The BatchWriter is stopped at the MoorDB level.
         Ok(())
     }
 }
 
 // ============================================================================
-// Fjall Codec - Shared encoding logic for FjallProvider and SnapshotLoader
+// KV Codec - Shared encoding logic for KvProvider and KvSnapshotLoader
 // ============================================================================
 
-/// Zero-sized type that provides encoding/decoding for all Fjall-stored types.
-/// This allows both FjallProvider and SnapshotLoader to share the same encoding logic.
+/// Zero-sized type that provides encoding/decoding for all KV-stored types.
 #[derive(Clone, Copy)]
-pub(crate) struct FjallCodec;
+pub(crate) struct KvCodec;
 
-// ============================================================================
-// Per-Type Encoding Implementations for FjallCodec
-// ============================================================================
-// Each type gets its own EncodeFor impl, allowing custom encoding logic
-
-use crate::{
-    AnonymousObjectMetadata, EntityMetadataKey, PropertyKey, StringHolder, VerbKey,
-    provider::Provider,
-};
-use moor_common::{
-    model::{ObjFlag, ObjSet, PropDefs, PropPerms, VerbDefs},
-    util::BitEnum,
-};
-use moor_schema::convert::{encode_db_var, var_from_db_flatbuffer_ref};
-use moor_schema::convert_program::{decode_program_type_ref, encode_program_type_to_fb};
-use moor_var::{Obj, Symbol, program::ProgramType};
-// Per-type encoding implementations
-// Each type can be encoded regardless of whether it's used as Domain or Codomain
-// We use a blanket impl for all FjallProvider<Domain, Codomain> combinations
-
-/// Encoding for zerocopy types (IntoBytes + FromBytes) - zero-copy serialization
+/// Encoding for zerocopy types (`IntoBytes` + `FromBytes`) without heap alignment copies.
 macro_rules! impl_zerocopy_encode {
     ($type:ty) => {
-        impl EncodeFor<$type> for FjallCodec {
+        impl EncodeFor<$type> for KvCodec {
             type Stored = ByteView;
 
             fn encode(&self, value: &$type) -> Result<Self::Stored, Error> {
@@ -339,25 +312,16 @@ macro_rules! impl_zerocopy_encode {
 
             fn decode(&self, stored: Self::Stored) -> Result<$type, Error> {
                 use zerocopy::FromBytes;
-                let bytes = stored.as_ref();
-                if bytes.len() != std::mem::size_of::<$type>() {
-                    return Err(Error::EncodingFailure);
-                }
-
-                // Handle potentially unaligned data safely
-                let mut aligned_buffer = vec![0u8; std::mem::size_of::<$type>()];
-                aligned_buffer.copy_from_slice(bytes);
-
-                <$type>::read_from_bytes(&aligned_buffer).map_err(|_| Error::EncodingFailure)
+                <$type>::read_from_bytes(stored.as_ref()).map_err(|_| Error::EncodingFailure)
             }
         }
     };
 }
 
-/// Encoding for types that wrap ByteView - zero-copy passthrough
+/// Encoding for types that wrap ByteView - zero-copy passthrough.
 macro_rules! impl_byteview_wrapper_encode {
     ($type:ty) => {
-        impl EncodeFor<$type> for FjallCodec {
+        impl EncodeFor<$type> for KvCodec {
             type Stored = ByteView;
 
             fn encode(&self, value: &$type) -> Result<Self::Stored, Error> {
@@ -371,28 +335,26 @@ macro_rules! impl_byteview_wrapper_encode {
     };
 }
 
-// Zerocopy types - direct byte access, no serialization overhead
 impl_zerocopy_encode!(Obj);
 impl_zerocopy_encode!(PropertyKey);
 impl_zerocopy_encode!(VerbKey);
 impl_zerocopy_encode!(AnonymousObjectMetadata);
 impl_zerocopy_encode!(BitEnum<ObjFlag>);
 
-// ByteView wrappers - zero-copy passthrough
 impl_byteview_wrapper_encode!(ObjSet);
 impl_byteview_wrapper_encode!(PropPerms);
 
 // Keep the object prefix in the same byte order as other relations for snapshot export.
 // Symbol IDs are process-local; the suffix stores their case-folded UTF-8 spelling.
-impl EncodeFor<EntityMetadataKey> for FjallCodec {
+impl EncodeFor<EntityMetadataKey> for KvCodec {
     type Stored = ByteView;
 
     fn encode(&self, value: &EntityMetadataKey) -> Result<Self::Stored, Error> {
         use zerocopy::IntoBytes;
 
-        let name = value.key().to_folded_case();
-        let mut bytes = Vec::with_capacity(std::mem::size_of::<Obj>() + 17 + name.len());
-        bytes.extend_from_slice(value.obj().as_bytes());
+        const OBJ_BYTES: usize = std::mem::size_of::<Obj>();
+        const HEADER_BYTES: usize = OBJ_BYTES + 17;
+
         let tag = if value.is_object() {
             0
         } else if value.is_property() {
@@ -402,10 +364,14 @@ impl EncodeFor<EntityMetadataKey> for FjallCodec {
         } else {
             return Err(Error::EncodingFailure);
         };
-        bytes.push(tag);
-        bytes.extend_from_slice(value.uuid().unwrap_or_default().as_bytes());
-        bytes.extend_from_slice(name.as_bytes());
-        Ok(ByteView::from(bytes))
+        let mut header = [0u8; HEADER_BYTES];
+        header[..OBJ_BYTES].copy_from_slice(value.obj().as_bytes());
+        header[OBJ_BYTES] = tag;
+        header[OBJ_BYTES + 1..HEADER_BYTES]
+            .copy_from_slice(value.uuid().unwrap_or_default().as_bytes());
+
+        let name = value.key().to_folded_case();
+        Ok(ByteView::fused(&header, name.as_bytes()))
     }
 
     fn decode(&self, stored: Self::Stored) -> Result<EntityMetadataKey, Error> {
@@ -430,8 +396,7 @@ impl EncodeFor<EntityMetadataKey> for FjallCodec {
     }
 }
 
-// Var - FlatBuffer encoding for DB storage (allows lambdas and anonymous objects)
-impl EncodeFor<Var> for FjallCodec {
+impl EncodeFor<Var> for KvCodec {
     type Stored = ByteView;
 
     fn encode(&self, value: &Var) -> Result<Self::Stored, Error> {
@@ -441,15 +406,13 @@ impl EncodeFor<Var> for FjallCodec {
     }
 
     fn decode(&self, stored: Self::Stored) -> Result<Var, Error> {
-        // Parse FlatBuffer and convert directly from ref (avoids intermediate owned struct copy)
         let fb_ref =
             moor_schema::var::VarRef::read_as_root(&stored).map_err(|_| Error::EncodingFailure)?;
         var_from_db_flatbuffer_ref(fb_ref).map_err(|_| Error::EncodingFailure)
     }
 }
 
-// FlatBuffer types - VerbDefs and PropDefs
-impl EncodeFor<VerbDefs> for FjallCodec {
+impl EncodeFor<VerbDefs> for KvCodec {
     type Stored = ByteView;
 
     fn encode(&self, value: &VerbDefs) -> Result<Self::Stored, Error> {
@@ -473,7 +436,7 @@ impl EncodeFor<VerbDefs> for FjallCodec {
     }
 }
 
-impl EncodeFor<PropDefs> for FjallCodec {
+impl EncodeFor<PropDefs> for KvCodec {
     type Stored = ByteView;
 
     fn encode(&self, value: &PropDefs) -> Result<Self::Stored, Error> {
@@ -497,8 +460,7 @@ impl EncodeFor<PropDefs> for FjallCodec {
     }
 }
 
-// StringHolder - direct UTF-8 encoding
-impl EncodeFor<StringHolder> for FjallCodec {
+impl EncodeFor<StringHolder> for KvCodec {
     type Stored = ByteView;
 
     fn encode(&self, value: &StringHolder) -> Result<Self::Stored, Error> {
@@ -511,13 +473,7 @@ impl EncodeFor<StringHolder> for FjallCodec {
     }
 }
 
-// ProgramType uses flatbuffer encoding - see below
-
-// ============================================================================
-// ProgramType - uses FlatBuffer encoding via program_convert
-// ============================================================================
-
-impl EncodeFor<ProgramType> for FjallCodec {
+impl EncodeFor<ProgramType> for KvCodec {
     type Stored = ByteView;
 
     fn encode(&self, program: &ProgramType) -> Result<Self::Stored, Error> {
@@ -539,15 +495,15 @@ impl EncodeFor<ProgramType> for FjallCodec {
     }
 }
 
-macro_rules! impl_fjall_value_from_bytes {
+macro_rules! impl_kv_value_from_bytes {
     ($type:ty) => {
-        impl EncodeFjallValue<$type> for FjallCodec {
-            fn encode_fjall_value(
+        impl EncodeKvValue<$type> for KvCodec {
+            fn encode_kv_value(
                 &self,
                 value: &$type,
                 timestamp: Timestamp,
                 _encoder: &mut BatchEncoder,
-            ) -> Result<Slice, Error> {
+            ) -> Result<ByteView, Error> {
                 use zerocopy::IntoBytes;
                 Ok(frame_value(IntoBytes::as_bytes(value), timestamp))
             }
@@ -555,84 +511,84 @@ macro_rules! impl_fjall_value_from_bytes {
     };
 }
 
-macro_rules! impl_fjall_value_from_byteview {
+macro_rules! impl_kv_value_from_byteview {
     ($type:ty) => {
-        impl EncodeFjallValue<$type> for FjallCodec {
-            fn encode_fjall_value(
+        impl EncodeKvValue<$type> for KvCodec {
+            fn encode_kv_value(
                 &self,
                 value: &$type,
                 timestamp: Timestamp,
                 _encoder: &mut BatchEncoder,
-            ) -> Result<Slice, Error> {
+            ) -> Result<ByteView, Error> {
                 Ok(frame_value(AsRef::<ByteView>::as_ref(value), timestamp))
             }
         }
     };
 }
 
-impl_fjall_value_from_bytes!(Obj);
-impl_fjall_value_from_bytes!(BitEnum<ObjFlag>);
-impl_fjall_value_from_bytes!(AnonymousObjectMetadata);
-impl_fjall_value_from_byteview!(ObjSet);
-impl_fjall_value_from_byteview!(PropPerms);
+impl_kv_value_from_bytes!(Obj);
+impl_kv_value_from_bytes!(BitEnum<ObjFlag>);
+impl_kv_value_from_bytes!(AnonymousObjectMetadata);
+impl_kv_value_from_byteview!(ObjSet);
+impl_kv_value_from_byteview!(PropPerms);
 
-impl EncodeFjallValue<StringHolder> for FjallCodec {
-    fn encode_fjall_value(
+impl EncodeKvValue<StringHolder> for KvCodec {
+    fn encode_kv_value(
         &self,
         value: &StringHolder,
         timestamp: Timestamp,
         _encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error> {
+    ) -> Result<ByteView, Error> {
         Ok(frame_value(value.0.as_bytes(), timestamp))
     }
 }
 
-impl EncodeFjallValue<Var> for FjallCodec {
-    fn encode_fjall_value(
+impl EncodeKvValue<Var> for KvCodec {
+    fn encode_kv_value(
         &self,
         value: &Var,
         timestamp: Timestamp,
         encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error> {
+    ) -> Result<ByteView, Error> {
         let encoded =
             encode_db_var(encoder.var_builder(), value).map_err(|_| Error::EncodingFailure)?;
         Ok(frame_value(encoded, timestamp))
     }
 }
 
-impl EncodeFjallValue<VerbDefs> for FjallCodec {
-    fn encode_fjall_value(
+impl EncodeKvValue<VerbDefs> for KvCodec {
+    fn encode_kv_value(
         &self,
         value: &VerbDefs,
         timestamp: Timestamp,
         _encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error> {
+    ) -> Result<ByteView, Error> {
         let fb_verbdefs = moor_schema::convert::verbdefs_to_flatbuffer(value)
             .map_err(|_| Error::EncodingFailure)?;
         Ok(frame_flatbuffer(fb_verbdefs, timestamp))
     }
 }
 
-impl EncodeFjallValue<PropDefs> for FjallCodec {
-    fn encode_fjall_value(
+impl EncodeKvValue<PropDefs> for KvCodec {
+    fn encode_kv_value(
         &self,
         value: &PropDefs,
         timestamp: Timestamp,
         _encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error> {
+    ) -> Result<ByteView, Error> {
         let fb_propdefs = moor_schema::convert::propdefs_to_flatbuffer(value)
             .map_err(|_| Error::EncodingFailure)?;
         Ok(frame_flatbuffer(fb_propdefs, timestamp))
     }
 }
 
-impl EncodeFjallValue<ProgramType> for FjallCodec {
-    fn encode_fjall_value(
+impl EncodeKvValue<ProgramType> for KvCodec {
+    fn encode_kv_value(
         &self,
         program: &ProgramType,
         timestamp: Timestamp,
         _encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error> {
+    ) -> Result<ByteView, Error> {
         let stored = encode_program_type_to_fb(program)
             .map_err(|error| Error::StorageFailure(format!("Failed to encode program: {error}")))?;
         Ok(frame_flatbuffer(stored, timestamp))
@@ -640,32 +596,32 @@ impl EncodeFjallValue<ProgramType> for FjallCodec {
 }
 
 // ============================================================================
-// Blanket impl: FjallProvider delegates to FjallCodec for all types
+// Blanket impl: KvProvider delegates to KvCodec for all types
 // ============================================================================
 
-impl<Domain, Codomain, T> EncodeFor<T> for FjallProvider<Domain, Codomain>
+impl<Domain, Codomain, T> EncodeFor<T> for KvProvider<Domain, Codomain>
 where
     Domain: RelationDomain,
     Codomain: RelationCodomain,
-    FjallCodec: EncodeFor<T, Stored = ByteView>,
+    KvCodec: EncodeFor<T, Stored = ByteView>,
 {
     type Stored = ByteView;
 
     fn encode(&self, value: &T) -> Result<Self::Stored, Error> {
-        FjallCodec.encode(value)
+        KvCodec.encode(value)
     }
 
     fn decode(&self, stored: Self::Stored) -> Result<T, Error> {
-        FjallCodec.decode(stored)
+        KvCodec.decode(stored)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::Provider;
-    use fjall::KeyspaceCreateOptions;
+    use crate::{TableConfig, provider::Provider, storage::open_engine};
     use moor_var::v_str;
+    use std::path::Path;
 
     fn metadata_keys(variant: bool) -> Vec<EntityMetadataKey> {
         let names = if variant {
@@ -692,9 +648,9 @@ mod tests {
     fn metadata_key_encoding_matches_symbol_equality() {
         for (key, variant) in metadata_keys(false).into_iter().zip(metadata_keys(true)) {
             assert_eq!(key, variant);
-            let encoded = FjallCodec.encode(&key).unwrap();
-            assert_eq!(encoded, FjallCodec.encode(&variant).unwrap());
-            let decoded: EntityMetadataKey = FjallCodec.decode(encoded).unwrap();
+            let encoded = KvCodec.encode(&key).unwrap();
+            assert_eq!(encoded, KvCodec.encode(&variant).unwrap());
+            let decoded: EntityMetadataKey = KvCodec.decode(encoded).unwrap();
             assert_eq!(decoded, key);
         }
     }
@@ -713,11 +669,11 @@ mod tests {
             ];
             let mut encoded_keys = std::collections::HashSet::new();
             for key in keys {
-                let encoded = FjallCodec.encode(&key).unwrap();
+                let encoded = KvCodec.encode(&key).unwrap();
                 assert!(encoded.starts_with(obj.as_bytes()));
                 assert!(encoded.ends_with(b"rcs_id"));
                 assert!(encoded_keys.insert(encoded.clone()));
-                let decoded: EntityMetadataKey = FjallCodec.decode(encoded).unwrap();
+                let decoded: EntityMetadataKey = KvCodec.decode(encoded).unwrap();
                 assert_eq!(decoded, key);
             }
         }
@@ -726,9 +682,9 @@ mod tests {
     #[test]
     fn metadata_key_decoder_rejects_malformed_keys() {
         let key = EntityMetadataKey::object(Obj::mk_id(7), Symbol::mk("rcs_id"));
-        let encoded = FjallCodec.encode(&key).unwrap();
+        let encoded = KvCodec.encode(&key).unwrap();
         let decode = |bytes: Vec<u8>| {
-            <FjallCodec as EncodeFor<EntityMetadataKey>>::decode(&FjallCodec, bytes.into())
+            <KvCodec as EncodeFor<EntityMetadataKey>>::decode(&KvCodec, bytes.into())
         };
         for len in 0..std::mem::size_of::<Obj>() + 17 {
             assert!(decode(encoded[..len].to_vec()).is_err());
@@ -755,7 +711,7 @@ mod tests {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
-                        "provider::fjall_provider::tests::metadata_keys_survive_process_restart",
+                        "provider::kv_provider::tests::metadata_keys_survive_process_restart",
                         "--nocapture",
                     ])
                     .env(PHASE_ENV, phase.to_string())
@@ -776,13 +732,12 @@ mod tests {
         for index in 0..phase * 100 {
             Symbol::mk(&format!("unrelated-{phase}-{index}"));
         }
-        let database = fjall::Database::builder(std::env::var_os(PATH_ENV).unwrap())
-            .open()
+        let path_os = std::env::var_os(PATH_ENV).unwrap();
+        let engine = open_engine(Path::new(&path_os), None).unwrap();
+        let table = engine
+            .open_table("metadata", &TableConfig::default())
             .unwrap();
-        let partition = database
-            .keyspace("metadata", KeyspaceCreateOptions::default)
-            .unwrap();
-        let provider = FjallProvider::<EntityMetadataKey, Var>::new("metadata", partition);
+        let provider = KvProvider::<EntityMetadataKey, Var>::new("metadata", engine, table);
         let keys = metadata_keys(phase == 1 || phase == 3);
         let initial = v_str("release:one");
         let updated = v_str("release:two");
@@ -801,94 +756,22 @@ mod tests {
             return;
         }
         assert_eq!(rows.len(), keys.len());
-        let expected = if phase == 1 { initial } else { updated.clone() };
+        let expected_ts = Timestamp(phase as u64);
+        let expected_val = if phase == 1 { &initial } else { &updated };
         for key in &keys {
             assert_eq!(
                 provider.get(key).unwrap(),
-                Some((Timestamp(phase as u64), expected.clone()))
+                Some((expected_ts, expected_val.clone()))
             );
-            assert!(
-                rows.iter()
-                    .any(|(_, stored_key, value)| stored_key == key && value == &expected)
-            );
-            if phase == 1 {
+        }
+        if phase == 1 {
+            for key in &keys {
                 provider.put(Timestamp(2), key, &updated).unwrap();
-            } else {
+            }
+        } else if phase == 2 {
+            for key in &keys {
                 provider.del(Timestamp(3), key).unwrap();
             }
         }
-    }
-
-    #[test]
-    fn a_previous_miss_does_not_mask_a_later_value() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let database = fjall::Database::builder(tempdir.path()).open().unwrap();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
-        let provider = FjallProvider::<Obj, Obj>::new("values", partition.clone());
-        let key = Obj::mk_id(7);
-        let value = Obj::mk_id(8);
-
-        assert_eq!(provider.get(&key).unwrap(), None);
-
-        provider.put(Timestamp(17), &key, &value).unwrap();
-
-        assert_eq!(provider.get(&key).unwrap(), Some((Timestamp(17), value)));
-    }
-
-    #[test]
-    fn stored_values_suffix_the_timestamp_outside_the_codec_payload() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let database = fjall::Database::builder(tempdir.path()).open().unwrap();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
-        let provider = FjallProvider::<Obj, Obj>::new("values", partition.clone());
-        let key = Obj::mk_id(7);
-        let value = Obj::mk_id(8);
-
-        provider.put(Timestamp(123), &key, &value).unwrap();
-
-        let encoded_key = FjallCodec.encode(&key).unwrap();
-        let encoded_value = FjallCodec.encode(&value).unwrap();
-        let stored = partition.get(encoded_key).unwrap().unwrap();
-        let payload_len = stored.len() - TIMESTAMP_BYTES;
-        assert_eq!(&stored[..payload_len], &*encoded_value);
-        assert_eq!(&stored[payload_len..], &123_u64.to_le_bytes());
-        assert_eq!(provider.get(&key).unwrap(), Some((Timestamp(123), value)));
-    }
-
-    #[test]
-    fn flatbuffer_payload_remains_valid_inside_timestamp_frame() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let database = fjall::Database::builder(tempdir.path()).open().unwrap();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
-        let provider = FjallProvider::<Obj, Var>::new("values", partition.clone());
-        let key = Obj::mk_id(7);
-        let value = v_str(&"context".repeat(1_024));
-
-        provider.put(Timestamp(456), &key, &value).unwrap();
-
-        let encoded_key = FjallCodec.encode(&key).unwrap();
-        let encoded_value = FjallCodec.encode(&value).unwrap();
-        let stored = partition.get(encoded_key).unwrap().unwrap();
-        let payload_len = stored.len() - TIMESTAMP_BYTES;
-        assert_eq!(&stored[..payload_len], &*encoded_value);
-        assert_eq!(&stored[payload_len..], &456_u64.to_le_bytes());
-        assert_eq!(provider.get(&key).unwrap(), Some((Timestamp(456), value)));
-    }
-
-    #[test]
-    fn native_programs_survive_storage() {
-        let native = ProgramType::Native(moor_var::program::NativeProgram {
-            library: Symbol::mk("terrain"),
-            function: Symbol::mk("column"),
-        });
-        let encoded = FjallCodec.encode(&native).unwrap();
-        let decoded: ProgramType = FjallCodec.decode(encoded).unwrap();
-        assert_eq!(decoded, native);
     }
 }

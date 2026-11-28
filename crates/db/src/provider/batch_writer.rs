@@ -11,12 +11,12 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Ordered background writer for atomic Fjall transaction batches.
+//! Ordered background writer for atomic storage transaction batches.
 //!
 //! Published transactions may reach this thread out of order because their CAS
 //! winners enqueue from different task threads. The writer holds only those
-//! out-of-order transactions and commits each contiguous transaction to Fjall
-//! immediately as its own cross-keyspace write batch.
+//! out-of-order transactions and commits each contiguous transaction to the
+//! storage engine immediately as its own cross-table write batch.
 
 mod persistence;
 mod workers;
@@ -34,6 +34,7 @@ use std::{
 };
 
 use ahash::AHashMap;
+use byteview::ByteView;
 use flume::{Receiver, Sender};
 use moor_common::threading::spawn_efficient;
 use moor_var::{Obj, Var};
@@ -49,6 +50,7 @@ use crate::{
         encode_list_append_record, encode_property_value_record_key,
         property_value_record_payload_bytes,
     },
+    storage::{EngineSnapshot, StorageEngine, TableId},
     tx::{Error, Timestamp},
 };
 use moor_common::model::{WorldStateCountOp, WorldStateTimerOp};
@@ -56,11 +58,11 @@ use moor_common::model::{WorldStateCountOp, WorldStateTimerOp};
 #[cfg(test)]
 use crate::provider::property_value_store::PROPERTY_VALUE_CHAIN_LIMITS;
 
-/// A single operation to be written to fjall.
+/// A single operation to be written to the storage engine.
 pub struct BatchOp {
-    /// The fjall partition (keyspace) to write to
-    pub partition: fjall::Keyspace,
-    /// The operation type
+    /// The storage table to write to.
+    pub table: TableId,
+    /// The operation type.
     pub op_type: BatchOpType,
     /// Logical source of the operation for slow-write diagnostics.
     pub source: BatchOpSource,
@@ -93,11 +95,11 @@ impl std::fmt::Display for BatchOpSource {
 
 pub enum BatchOpType {
     Insert {
-        key: fjall::Slice,
+        key: ByteView,
         value: Box<dyn BatchValue>,
     },
     Delete {
-        key: fjall::Slice,
+        key: ByteView,
     },
     PropertyValue(PreparedPropertyValueOp),
 }
@@ -125,17 +127,17 @@ pub trait BatchValue: Send {
         self: Box<Self>,
         timestamp: Timestamp,
         encoder: &mut BatchEncoder,
-    ) -> Result<fjall::Slice, Error>;
+    ) -> Result<ByteView, Error>;
 }
 
-struct EncodedBatchValue(fjall::Slice);
+struct EncodedBatchValue(ByteView);
 
 impl BatchValue for EncodedBatchValue {
     fn encode(
         self: Box<Self>,
         _timestamp: Timestamp,
         _encoder: &mut BatchEncoder,
-    ) -> Result<fjall::Slice, Error> {
+    ) -> Result<ByteView, Error> {
         Ok(self.0)
     }
 }
@@ -149,18 +151,13 @@ pub struct CommitBatch {
 }
 
 struct EncodedBatchOp {
-    partition: fjall::Keyspace,
+    table: TableId,
     op_type: EncodedBatchOpType,
 }
 
 enum EncodedBatchOpType {
-    Insert {
-        key: fjall::Slice,
-        value: fjall::Slice,
-    },
-    Delete {
-        key: fjall::Slice,
-    },
+    Insert { key: ByteView, value: ByteView },
+    Delete { key: ByteView },
     PropertyValue(EncodedPropertyValueOp),
 }
 
@@ -171,10 +168,10 @@ struct EncodedPropertyValueOp {
 
 enum EncodedPropertyValueMutation {
     Replace {
-        record: fjall::Slice,
+        record: ByteView,
     },
     AppendList {
-        record: fjall::Slice,
+        record: ByteView,
         payload_bytes: usize,
         final_value: Var,
     },
@@ -222,14 +219,9 @@ impl CommitBatch {
         }
     }
 
-    pub fn insert(
-        &mut self,
-        partition: fjall::Keyspace,
-        key: impl Into<fjall::Slice>,
-        value: Box<dyn BatchValue>,
-    ) {
+    pub fn insert(&mut self, table: TableId, key: impl Into<ByteView>, value: Box<dyn BatchValue>) {
         self.operations.push(BatchOp {
-            partition,
+            table,
             op_type: BatchOpType::Insert {
                 key: key.into(),
                 value,
@@ -240,11 +232,11 @@ impl CommitBatch {
 
     pub fn insert_encoded(
         &mut self,
-        partition: fjall::Keyspace,
-        key: impl Into<fjall::Slice>,
-        value: impl Into<fjall::Slice>,
+        table: TableId,
+        key: impl Into<ByteView>,
+        value: impl Into<ByteView>,
     ) {
-        self.insert(partition, key, Box::new(EncodedBatchValue(value.into())));
+        self.insert(table, key, Box::new(EncodedBatchValue(value.into())));
     }
 
     pub fn from_ops(version: u64, timestamp: Timestamp, operations: Vec<BatchOp>) -> Self {
@@ -256,19 +248,21 @@ impl CommitBatch {
     }
 }
 
+type SnapshotReply = oneshot::Sender<Result<Box<dyn EngineSnapshot>, String>>;
+
 /// Message sent to the writer thread.
 enum WriterMsg {
     /// Persist one complete published transaction.
     Commit(EncodedBatchResult),
-    /// Confirm that Fjall has committed through this publication version.
+    /// Confirm that the storage engine has committed through this publication version.
     Barrier {
         through_version: u64,
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// Return a cross-keyspace snapshot after committing through this version.
+    /// Return a cross-table snapshot after committing through this version.
     Snapshot {
         through_version: u64,
-        reply: oneshot::Sender<Result<fjall::Snapshot, String>>,
+        reply: SnapshotReply,
     },
 }
 
@@ -290,7 +284,7 @@ enum RollupMsg {
 }
 
 struct RollupResult {
-    record: fjall::Slice,
+    record: ByteView,
     elapsed: Duration,
 }
 
@@ -567,7 +561,7 @@ impl CommitAdmissionGate {
 struct WriterState {
     waiting_batches: BTreeMap<u64, Result<EncodedCommitBatch, String>>,
     barrier_waiters: Vec<(u64, oneshot::Sender<Result<(), String>>)>,
-    snapshot_waiters: Vec<(u64, oneshot::Sender<Result<fjall::Snapshot, String>>)>,
+    snapshot_waiters: Vec<(u64, SnapshotReply)>,
     next_version: u64,
     property_value_chains: AHashMap<PropertyKey, PropertyValueChain>,
     property_value_limits: PropertyValueChainLimits,
@@ -612,7 +606,7 @@ impl WriterState {
     }
 }
 
-/// Background writer that commits published transactions to Fjall in version order.
+/// Background writer that commits published transactions to the storage engine in version order.
 pub struct BatchWriter {
     sender: Sender<WriterMsg>,
     encoder_sender: Sender<EncoderMsg>,
@@ -628,12 +622,12 @@ const ENCODE_WARNING_DURATION: Duration = Duration::from_secs(1);
 
 impl BatchWriter {
     #[cfg(test)]
-    pub fn new(db: fjall::Database) -> Self {
-        Self::with_property_value_state(db, AHashMap::new(), PROPERTY_VALUE_CHAIN_LIMITS)
+    pub(crate) fn new(engine: Arc<dyn StorageEngine>) -> Self {
+        Self::with_property_value_state(engine, AHashMap::new(), PROPERTY_VALUE_CHAIN_LIMITS)
     }
 
     pub(crate) fn with_property_value_state(
-        db: fjall::Database,
+        engine: Arc<dyn StorageEngine>,
         property_value_chains: AHashMap<PropertyKey, PropertyValueChain>,
         property_value_limits: PropertyValueChainLimits,
     ) -> Self {
@@ -670,7 +664,7 @@ impl BatchWriter {
 
         let join_handle = spawn_efficient("moor-batch-writer", move || {
             Self::writer_loop(
-                db,
+                engine,
                 receiver,
                 ks,
                 completed,
@@ -750,7 +744,7 @@ impl BatchWriter {
             let start = Instant::now();
             let result = encode_full_record(encoder.var_builder(), &value, timestamp)
                 .map(|record| RollupResult {
-                    record: record.into(),
+                    record,
                     elapsed: start.elapsed(),
                 })
                 .map_err(|error| format!("failed to encode property-value rollup: {error}"));
@@ -759,13 +753,13 @@ impl BatchWriter {
     }
 
     fn writer_loop(
-        db: fjall::Database,
+        engine: Arc<dyn StorageEngine>,
         receiver: Receiver<WriterMsg>,
         kill_switch: Arc<AtomicBool>,
         completed_version: Arc<AtomicU64>,
         init: WriterInit,
     ) -> Result<(), String> {
-        let result = Self::run_writer(db, receiver, kill_switch, completed_version, init);
+        let result = Self::run_writer(engine, receiver, kill_switch, completed_version, init);
         if let Err(error) = &result {
             error!("Batch writer failed: {error}");
             #[cfg(not(test))]
@@ -775,7 +769,7 @@ impl BatchWriter {
     }
 
     fn run_writer(
-        db: fjall::Database,
+        engine: Arc<dyn StorageEngine>,
         receiver: Receiver<WriterMsg>,
         kill_switch: Arc<AtomicBool>,
         completed_version: Arc<AtomicU64>,
@@ -792,12 +786,17 @@ impl BatchWriter {
             if kill_switch.load(Ordering::Relaxed) {
                 while let Ok(msg) = receiver.try_recv() {
                     Self::handle_message(
-                        &db,
+                        engine.as_ref(),
                         msg,
                         &mut state,
                         completed_version.load(Ordering::Acquire),
                     )?;
-                    Self::persist_ready(&db, &mut state, &completed_version, &rollup_encoder)?;
+                    Self::persist_ready(
+                        engine.as_ref(),
+                        &mut state,
+                        &completed_version,
+                        &rollup_encoder,
+                    )?;
                 }
 
                 if !state.waiting_batches.is_empty() {
@@ -811,7 +810,7 @@ impl BatchWriter {
 
                 Self::reply_ready_barriers(&mut state, completed_version.load(Ordering::Acquire));
                 Self::reply_ready_snapshots(
-                    &db,
+                    engine.as_ref(),
                     &mut state,
                     completed_version.load(Ordering::Acquire),
                 );
@@ -821,12 +820,17 @@ impl BatchWriter {
             match receiver.recv_timeout(RECEIVE_POLL_INTERVAL) {
                 Ok(msg) => {
                     Self::handle_message(
-                        &db,
+                        engine.as_ref(),
                         msg,
                         &mut state,
                         completed_version.load(Ordering::Acquire),
                     )?;
-                    Self::persist_ready(&db, &mut state, &completed_version, &rollup_encoder)?;
+                    Self::persist_ready(
+                        engine.as_ref(),
+                        &mut state,
+                        &completed_version,
+                        &rollup_encoder,
+                    )?;
                 }
                 Err(flume::RecvTimeoutError::Timeout) => {}
                 Err(flume::RecvTimeoutError::Disconnected) => {
@@ -839,7 +843,7 @@ impl BatchWriter {
     }
 
     fn handle_message(
-        db: &fjall::Database,
+        engine: &dyn StorageEngine,
         msg: WriterMsg,
         state: &mut WriterState,
         completed_version: u64,
@@ -862,7 +866,9 @@ impl BatchWriter {
                 reply,
             } => {
                 if through_version <= completed_version {
-                    reply.send(Ok(db.snapshot())).ok();
+                    reply
+                        .send(engine.snapshot().map_err(|error| error.to_string()))
+                        .ok();
                 } else {
                     state.snapshot_waiters.push((through_version, reply));
                 }
@@ -872,7 +878,7 @@ impl BatchWriter {
     }
 
     fn persist_ready(
-        db: &fjall::Database,
+        engine: &dyn StorageEngine,
         state: &mut WriterState,
         completed_version: &AtomicU64,
         rollup_encoder: &RollupEncoder,
@@ -885,7 +891,7 @@ impl BatchWriter {
                     return Err(error);
                 }
             };
-            let result = PreparedPersistence::prepare(db, batch, state, rollup_encoder)
+            let result = PreparedPersistence::prepare(engine, batch, state, rollup_encoder)
                 .and_then(PreparedPersistence::commit)
                 .map(|persisted| persisted.complete(completed_version));
             if let Err(error) = result {
@@ -911,7 +917,7 @@ impl BatchWriter {
 
             for op in operations {
                 let BatchOp {
-                    partition,
+                    table,
                     op_type,
                     source,
                 } = op;
@@ -952,9 +958,7 @@ impl BatchWriter {
                                     WorldStateCountOp::PropertyValueFullEncodedBytes,
                                     isize::try_from(record.len()).unwrap_or(isize::MAX),
                                 );
-                                EncodedPropertyValueMutation::Replace {
-                                    record: record.into(),
-                                }
+                                EncodedPropertyValueMutation::Replace { record }
                             }
                             PreparedPropertyValueMutation::AppendList {
                                 suffix,
@@ -979,7 +983,7 @@ impl BatchWriter {
                                     isize::try_from(record.len()).unwrap_or(isize::MAX),
                                 );
                                 EncodedPropertyValueMutation::AppendList {
-                                    record: record.into(),
+                                    record,
                                     payload_bytes,
                                     final_value,
                                 }
@@ -1009,7 +1013,7 @@ impl BatchWriter {
                         })
                     }
                 };
-                encoded_operations.push(EncodedBatchOp { partition, op_type });
+                encoded_operations.push(EncodedBatchOp { table, op_type });
             }
 
             let elapsed = start.elapsed();
@@ -1045,14 +1049,16 @@ impl BatchWriter {
     }
 
     fn reply_ready_snapshots(
-        db: &fjall::Database,
+        engine: &dyn StorageEngine,
         state: &mut WriterState,
         completed_version: u64,
     ) {
         let mut pending = Vec::with_capacity(state.snapshot_waiters.len());
         for (version, reply) in state.snapshot_waiters.drain(..) {
             if version <= completed_version {
-                reply.send(Ok(db.snapshot())).ok();
+                reply
+                    .send(engine.snapshot().map_err(|error| error.to_string()))
+                    .ok();
             } else {
                 pending.push((version, reply));
             }
@@ -1107,9 +1113,9 @@ impl BatchWriter {
         self.completed_version.load(Ordering::Acquire)
     }
 
-    /// Wait until Fjall has accepted every transaction through `through_version`.
+    /// Wait until the storage engine has accepted every transaction through `through_version`.
     ///
-    /// This does not request an fsync or wait for memtable flushing or compaction.
+    /// This does not request an fsync or wait for engine maintenance.
     pub fn wait_for_version(&self, through_version: u64) -> Result<(), String> {
         let (reply, receiver) = oneshot::channel();
         self.sender
@@ -1119,15 +1125,15 @@ impl BatchWriter {
             })
             .map_err(|_| "batch writer channel disconnected".to_string())?;
         receiver.recv().map_err(|error| {
-            format!("failed waiting for Fjall through version {through_version}: {error}")
+            format!("failed waiting for storage through version {through_version}: {error}")
         })?
     }
 
-    pub fn snapshot(
+    pub(crate) fn snapshot(
         &self,
         through_version: u64,
         timeout: Duration,
-    ) -> Result<fjall::Snapshot, String> {
+    ) -> Result<Box<dyn EngineSnapshot>, String> {
         let (reply, receiver) = oneshot::channel();
         let msg = WriterMsg::Snapshot {
             through_version,
@@ -1138,7 +1144,7 @@ impl BatchWriter {
             .map_err(|_| "batch writer channel disconnected".to_string())?;
         receiver.recv_timeout(timeout).map_err(|error| {
             format!(
-                "timed out waiting for Fjall snapshot through version {through_version}: {error}"
+                "timed out waiting for storage snapshot through version {through_version}: {error}"
             )
         })?
     }
@@ -1151,26 +1157,26 @@ impl BatchWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::property_value_store::{
-        PropertyValueReconstructor, encode_property_value_record_key,
+    use crate::{
+        StorageMaintenanceStats, TableConfig,
+        provider::property_value_store::{
+            PropertyValueReconstructor, encode_property_value_record_key,
+        },
+        storage::{CommitStats, CompactionOutcome, KeyRange, KvIter, WriteOp, open_engine},
     };
-    use fjall::{KeyspaceCreateOptions, Readable};
     use moor_var::{List, v_int, v_list};
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
 
-    fn test_database() -> (tempfile::TempDir, fjall::Database) {
+    fn test_engine() -> (tempfile::TempDir, Arc<dyn StorageEngine>) {
         let tempdir = tempfile::tempdir().unwrap();
-        let database = fjall::Database::builder(tempdir.path()).open().unwrap();
-        (tempdir, database)
+        let engine = open_engine(tempdir.path(), None).unwrap();
+        (tempdir, engine)
     }
 
-    fn encoded_batch(
-        version: u64,
-        partition: &fjall::Keyspace,
-        key: &[u8],
-        value: &[u8],
-    ) -> CommitBatch {
+    fn encoded_batch(version: u64, table: TableId, key: &[u8], value: &[u8]) -> CommitBatch {
         let mut batch = CommitBatch::with_capacity(version, Timestamp(version), 1);
-        batch.insert_encoded(partition.clone(), key.to_vec(), value.to_vec());
+        batch.insert_encoded(table, key.to_vec(), value.to_vec());
         batch
     }
 
@@ -1179,6 +1185,55 @@ mod tests {
             .admit_commit(batch.timestamp)
             .map_err(|error| error.to_string())?;
         writer.write(batch, admission)
+    }
+
+    struct CountingEngine {
+        inner: Arc<dyn StorageEngine>,
+        commits: Arc<AtomicUsize>,
+    }
+
+    impl StorageEngine for CountingEngine {
+        fn open_table(&self, name: &'static str, options: &TableConfig) -> Result<TableId, Error> {
+            self.inner.open_table(name, options)
+        }
+        fn table_exists(&self, name: &str) -> bool {
+            self.inner.table_exists(name)
+        }
+        fn table_count(&self) -> usize {
+            self.inner.table_count()
+        }
+        fn get(&self, table: TableId, key: &[u8]) -> Result<Option<ByteView>, Error> {
+            self.inner.get(table, key)
+        }
+        fn range<'a>(
+            &'a self,
+            table: TableId,
+            bounds: KeyRange,
+        ) -> Result<Box<dyn KvIter + 'a>, Error> {
+            self.inner.range(table, bounds)
+        }
+        fn commit(&self, ops: &mut dyn Iterator<Item = WriteOp>) -> Result<CommitStats, Error> {
+            self.commits.fetch_add(1, Ordering::AcqRel);
+            self.inner.commit(ops)
+        }
+        fn sync(&self) -> Result<(), Error> {
+            self.inner.sync()
+        }
+        fn snapshot(&self) -> Result<Box<dyn EngineSnapshot>, Error> {
+            self.inner.snapshot()
+        }
+        fn disk_bytes(&self) -> u64 {
+            self.inner.disk_bytes()
+        }
+        fn storage_paths(&self) -> Vec<PathBuf> {
+            self.inner.storage_paths()
+        }
+        fn maintenance_stats(&self) -> Option<StorageMaintenanceStats> {
+            self.inner.maintenance_stats()
+        }
+        fn compact(&self, table: TableId) -> Result<CompactionOutcome, Error> {
+            self.inner.compact(table)
+        }
     }
 
     #[test]
@@ -1277,7 +1332,7 @@ mod tests {
 
     fn property_batch(
         version: u64,
-        partition: &fjall::Keyspace,
+        table: TableId,
         property: &PropertyKey,
         mutation: PreparedPropertyValueMutation,
     ) -> CommitBatch {
@@ -1285,7 +1340,7 @@ mod tests {
             version,
             Timestamp(version),
             vec![BatchOp {
-                partition: partition.clone(),
+                table,
                 op_type: BatchOpType::PropertyValue(PreparedPropertyValueOp {
                     property: property.clone(),
                     mutation,
@@ -1301,68 +1356,68 @@ mod tests {
 
     #[test]
     fn transaction_is_committed_before_snapshot() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
+        let (_tempdir, engine) = test_engine();
+        let table = engine
+            .open_table("values", &TableConfig::default())
             .unwrap();
-        let writer = BatchWriter::new(database);
+        let writer = BatchWriter::new(engine);
 
-        write(&writer, encoded_batch(1, &partition, b"key", b"value")).unwrap();
+        write(&writer, encoded_batch(1, table, b"key", b"value")).unwrap();
         let snapshot = writer.snapshot(1, Duration::from_secs(1)).unwrap();
 
         assert_eq!(writer.completed_version(), 1);
         assert_eq!(
-            snapshot.get(&partition, b"key").unwrap().as_deref(),
+            snapshot.get(table, b"key").unwrap().as_deref(),
             Some(&b"value"[..])
         );
     }
 
     #[test]
     fn persistence_barrier_waits_for_transaction() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
+        let (_tempdir, engine) = test_engine();
+        let table = engine
+            .open_table("values", &TableConfig::default())
             .unwrap();
-        let writer = BatchWriter::new(database);
+        let writer = BatchWriter::new(engine.clone());
 
-        write(&writer, encoded_batch(1, &partition, b"key", b"value")).unwrap();
+        write(&writer, encoded_batch(1, table, b"key", b"value")).unwrap();
         writer.wait_for_version(1).unwrap();
 
         assert_eq!(writer.completed_version(), 1);
         assert_eq!(
-            partition.get(b"key").unwrap().as_deref(),
+            engine.get(table, b"key").unwrap().as_deref(),
             Some(&b"value"[..])
         );
     }
 
     #[test]
     fn publication_versions_are_persisted_in_order() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
+        let (_tempdir, engine) = test_engine();
+        let table = engine
+            .open_table("values", &TableConfig::default())
             .unwrap();
-        let writer = BatchWriter::new(database);
+        let writer = BatchWriter::new(engine);
 
-        write(&writer, encoded_batch(2, &partition, b"key", b"newer")).unwrap();
+        write(&writer, encoded_batch(2, table, b"key", b"newer")).unwrap();
         assert_eq!(writer.completed_version(), 0);
 
-        write(&writer, encoded_batch(1, &partition, b"key", b"older")).unwrap();
+        write(&writer, encoded_batch(1, table, b"key", b"older")).unwrap();
         let snapshot = writer.snapshot(2, Duration::from_secs(1)).unwrap();
 
         assert_eq!(
-            snapshot.get(&partition, b"key").unwrap().as_deref(),
+            snapshot.get(table, b"key").unwrap().as_deref(),
             Some(&b"newer"[..])
         );
     }
 
     #[test]
     fn missing_version_fails_shutdown_without_completing_waiters() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
+        let (_tempdir, engine) = test_engine();
+        let table = engine
+            .open_table("values", &TableConfig::default())
             .unwrap();
-        let writer = BatchWriter::new(database);
-        write(&writer, encoded_batch(2, &partition, b"key", b"later")).unwrap();
+        let writer = BatchWriter::new(engine.clone());
+        write(&writer, encoded_batch(2, table, b"key", b"later")).unwrap();
         let (reply, receiver) = oneshot::channel();
         writer
             .sender
@@ -1380,18 +1435,18 @@ mod tests {
                 .contains("gap before version 1")
         );
         assert_eq!(writer.completed_version(), 0);
-        assert!(partition.get(b"key").unwrap().is_none());
+        assert!(engine.get(table, b"key").unwrap().is_none());
     }
 
     #[test]
     fn duplicate_batches_are_rejected_before_and_after_persistence() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
+        let (_tempdir, engine) = test_engine();
+        let table = engine
+            .open_table("values", &TableConfig::default())
             .unwrap();
         let mut state = WriterState::new(AHashMap::new(), PROPERTY_VALUE_CHAIN_LIMITS);
         let mut encoder = BatchEncoder::new();
-        let batch = || encoded_batch(2, &partition, b"key", b"value");
+        let batch = || encoded_batch(2, table, b"key", b"value");
         state
             .add_batch(BatchWriter::encode_batch(batch(), &mut encoder))
             .unwrap();
@@ -1406,14 +1461,19 @@ mod tests {
         let completed = AtomicU64::new(0);
         state
             .add_batch(BatchWriter::encode_batch(
-                encoded_batch(1, &partition, b"key", b"first"),
+                encoded_batch(1, table, b"key", b"first"),
                 &mut encoder,
             ))
             .unwrap();
-        BatchWriter::persist_ready(&database, &mut state, &completed, &RollupEncoder { sender })
-            .unwrap();
+        BatchWriter::persist_ready(
+            engine.as_ref(),
+            &mut state,
+            &completed,
+            &RollupEncoder { sender },
+        )
+        .unwrap();
         let duplicate =
-            BatchWriter::encode_batch(encoded_batch(1, &partition, b"key", b"wrong"), &mut encoder);
+            BatchWriter::encode_batch(encoded_batch(1, table, b"key", b"wrong"), &mut encoder);
         assert!(
             state
                 .add_batch(duplicate)
@@ -1421,30 +1481,33 @@ mod tests {
                 .contains("duplicate persistence batch")
         );
         assert_eq!(completed.load(Ordering::Acquire), 2);
-        assert_eq!(partition.get(b"key").unwrap().unwrap().as_ref(), b"value");
+        assert_eq!(
+            engine.get(table, b"key").unwrap().unwrap().as_ref(),
+            b"value"
+        );
     }
 
     #[test]
     fn drop_drains_pending_writes_and_stop_is_repeatable() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
+        let (_tempdir, engine) = test_engine();
+        let table = engine
+            .open_table("values", &TableConfig::default())
             .unwrap();
         {
-            let writer = BatchWriter::new(database.clone());
+            let writer = BatchWriter::new(engine.clone());
             for version in (1..=32).rev() {
                 write(
                     &writer,
-                    encoded_batch(version, &partition, b"key", &version.to_be_bytes()),
+                    encoded_batch(version, table, b"key", &version.to_be_bytes()),
                 )
                 .unwrap();
             }
         }
         assert_eq!(
-            partition.get(b"key").unwrap().unwrap().as_ref(),
+            engine.get(table, b"key").unwrap().unwrap().as_ref(),
             &32_u64.to_be_bytes()
         );
-        let writer = Arc::new(BatchWriter::new(database));
+        let writer = Arc::new(BatchWriter::new(engine));
         let other = writer.clone();
         let stop = std::thread::spawn(move || other.stop());
         writer.stop().unwrap();
@@ -1453,67 +1516,69 @@ mod tests {
     }
 
     #[test]
-    fn separate_transactions_use_separate_fjall_batches() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
+    fn separate_transactions_use_separate_storage_batches() {
+        let (_tempdir, inner) = test_engine();
+        let commits = Arc::new(AtomicUsize::new(0));
+        let engine: Arc<dyn StorageEngine> = Arc::new(CountingEngine {
+            inner,
+            commits: commits.clone(),
+        });
+        let table = engine
+            .open_table("values", &TableConfig::default())
             .unwrap();
-        let writer = BatchWriter::new(database.clone());
-        let initial_seqno = database.visible_seqno();
+        let writer = BatchWriter::new(engine);
 
-        write(&writer, encoded_batch(1, &partition, b"key", b"first")).unwrap();
-        write(&writer, encoded_batch(2, &partition, b"key", b"second")).unwrap();
+        write(&writer, encoded_batch(1, table, b"key", b"first")).unwrap();
+        write(&writer, encoded_batch(2, table, b"key", b"second")).unwrap();
         let snapshot = writer.snapshot(2, Duration::from_secs(1)).unwrap();
 
-        assert_eq!(database.visible_seqno(), initial_seqno + 2);
+        assert_eq!(commits.load(Ordering::Acquire), 2);
         assert_eq!(
-            snapshot.get(&partition, b"key").unwrap().as_deref(),
+            snapshot.get(table, b"key").unwrap().as_deref(),
             Some(&b"second"[..])
         );
     }
 
     #[test]
     fn one_batch_updates_multiple_relations_before_snapshot() {
-        let (_tempdir, database) = test_database();
-        let first = database
-            .keyspace("first", KeyspaceCreateOptions::default)
+        let (_tempdir, engine) = test_engine();
+        let first = engine.open_table("first", &TableConfig::default()).unwrap();
+        let second = engine
+            .open_table("second", &TableConfig::default())
             .unwrap();
-        let second = database
-            .keyspace("second", KeyspaceCreateOptions::default)
-            .unwrap();
-        let writer = BatchWriter::new(database.clone());
+        let writer = BatchWriter::new(engine);
         let mut batch = CommitBatch::with_capacity(1, Timestamp(1), 2);
-        batch.insert_encoded(first.clone(), b"key".to_vec(), b"first".to_vec());
-        batch.insert_encoded(second.clone(), b"key".to_vec(), b"second".to_vec());
+        batch.insert_encoded(first, b"key".to_vec(), b"first".to_vec());
+        batch.insert_encoded(second, b"key".to_vec(), b"second".to_vec());
 
         write(&writer, batch).unwrap();
         let snapshot = writer.snapshot(1, Duration::from_secs(1)).unwrap();
 
         assert_eq!(
-            snapshot.get(&first, b"key").unwrap().as_deref(),
+            snapshot.get(first, b"key").unwrap().as_deref(),
             Some(&b"first"[..])
         );
         assert_eq!(
-            snapshot.get(&second, b"key").unwrap().as_deref(),
+            snapshot.get(second, b"key").unwrap().as_deref(),
             Some(&b"second"[..])
         );
     }
 
     #[test]
     fn property_appends_roll_up_in_publication_order() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("object_propvalues", KeyspaceCreateOptions::default)
+        let (_tempdir, engine) = test_engine();
+        let table = engine
+            .open_table("object_propvalues", &TableConfig::default())
             .unwrap();
         let limits = PropertyValueChainLimits::new(2, usize::MAX);
-        let writer = BatchWriter::with_property_value_state(database, AHashMap::new(), limits);
+        let writer = BatchWriter::with_property_value_state(engine, AHashMap::new(), limits);
         let property = PropertyKey::new(&Obj::mk_id(42), Uuid::from_u128(7));
 
         write(
             &writer,
             property_batch(
                 2,
-                &partition,
+                table,
                 &property,
                 PreparedPropertyValueMutation::AppendList {
                     suffix: List::mk_list(&[v_int(2)]),
@@ -1526,7 +1591,7 @@ mod tests {
             &writer,
             property_batch(
                 1,
-                &partition,
+                table,
                 &property,
                 PreparedPropertyValueMutation::Replace {
                     value: v_list(&[v_int(1)]),
@@ -1537,11 +1602,11 @@ mod tests {
 
         let before_rollup = writer.snapshot(2, Duration::from_secs(2)).unwrap();
         let full_record = before_rollup
-            .get(&partition, encode_property_value_record_key(&property, 1))
+            .get(table, &encode_property_value_record_key(&property, 1))
             .unwrap()
             .expect("complete record");
         let append_record = before_rollup
-            .get(&partition, encode_property_value_record_key(&property, 2))
+            .get(table, &encode_property_value_record_key(&property, 2))
             .unwrap()
             .expect("append record");
         let mut reconstructor = PropertyValueReconstructor::new(limits);
@@ -1555,7 +1620,7 @@ mod tests {
             &writer,
             property_batch(
                 3,
-                &partition,
+                table,
                 &property,
                 PreparedPropertyValueMutation::AppendList {
                     suffix: List::mk_list(&[v_int(3)]),
@@ -1567,36 +1632,36 @@ mod tests {
         let after_rollup = writer.snapshot(3, Duration::from_secs(2)).unwrap();
         assert!(
             before_rollup
-                .get(&partition, encode_property_value_record_key(&property, 1))
+                .get(table, &encode_property_value_record_key(&property, 1))
                 .unwrap()
                 .is_some()
         );
         assert!(
             before_rollup
-                .get(&partition, encode_property_value_record_key(&property, 2))
+                .get(table, &encode_property_value_record_key(&property, 2))
                 .unwrap()
                 .is_some()
         );
         assert_eq!(
             before_rollup
-                .get(&partition, encode_property_value_record_key(&property, 3))
+                .get(table, &encode_property_value_record_key(&property, 3))
                 .unwrap(),
             None
         );
         assert_eq!(
             after_rollup
-                .get(&partition, encode_property_value_record_key(&property, 1))
+                .get(table, &encode_property_value_record_key(&property, 1))
                 .unwrap(),
             None
         );
         assert_eq!(
             after_rollup
-                .get(&partition, encode_property_value_record_key(&property, 2))
+                .get(table, &encode_property_value_record_key(&property, 2))
                 .unwrap(),
             None
         );
         let record = after_rollup
-            .get(&partition, encode_property_value_record_key(&property, 3))
+            .get(table, &encode_property_value_record_key(&property, 3))
             .unwrap()
             .expect("rollup record");
         let mut reconstructor = PropertyValueReconstructor::new(limits);
@@ -1641,20 +1706,20 @@ mod tests {
             self: Box<Self>,
             _timestamp: Timestamp,
             _encoder: &mut BatchEncoder,
-        ) -> Result<fjall::Slice, Error> {
+        ) -> Result<ByteView, Error> {
             Err(Error::EncodingFailure)
         }
     }
 
     #[test]
     fn failed_encoding_does_not_complete_snapshot_boundary() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
+        let (_tempdir, engine) = test_engine();
+        let table = engine
+            .open_table("values", &TableConfig::default())
             .unwrap();
-        let writer = BatchWriter::new(database);
+        let writer = BatchWriter::new(engine.clone());
         let mut batch = CommitBatch::with_capacity(2, Timestamp(2), 1);
-        batch.insert(partition.clone(), b"key".to_vec(), Box::new(FailingValue));
+        batch.insert(table, b"key".to_vec(), Box::new(FailingValue));
 
         write(&writer, batch).unwrap();
 
@@ -1667,7 +1732,7 @@ mod tests {
             })
             .unwrap();
 
-        write(&writer, encoded_batch(1, &partition, b"other", b"value")).unwrap();
+        write(&writer, encoded_batch(1, table, b"other", b"value")).unwrap();
         let error = match receiver.recv_timeout(Duration::from_secs(1)).unwrap() {
             Ok(_) => panic!("snapshot unexpectedly succeeded"),
             Err(error) => error,
@@ -1675,6 +1740,6 @@ mod tests {
 
         assert!(error.contains("failed to encode batch value"));
         assert_eq!(writer.completed_version(), 1);
-        assert_eq!(partition.get(b"key").unwrap(), None);
+        assert_eq!(engine.get(table, b"key").unwrap(), None);
     }
 }

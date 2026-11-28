@@ -284,9 +284,9 @@ impl PublishedCommit<'_> {
                 continue;
             }
             batch.insert_encoded(
-                db.sequences_partition.clone(),
-                i.to_le_bytes(),
-                db.sequences.load(i).to_le_bytes(),
+                db.sequences_table,
+                i.to_le_bytes().as_slice(),
+                db.sequences.load(i).to_le_bytes().as_slice(),
             );
         }
         if let Err(error) = db.batch_writer.write(batch, admission) {

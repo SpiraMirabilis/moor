@@ -28,11 +28,13 @@ mod config;
 mod engine;
 mod model;
 mod provider;
+mod storage;
 mod tx;
 
 use crate::engine::MoorDB;
 
 pub use engine::DatabaseRelation;
+pub use storage::EngineKind;
 
 pub use api::world_state::DbWorldState;
 pub use api::{
@@ -225,7 +227,7 @@ impl TxDB {
         self.storage.mark_all_fully_loaded();
     }
 
-    /// Wait until the current published state has been committed into Fjall.
+    /// Wait until the current published state has been committed into the storage engine.
     ///
     /// This does not request an fsync or wait for LSM maintenance.
     pub fn wait_for_persistence(&self) -> Result<(), WorldStateError> {
@@ -299,7 +301,7 @@ impl Database for TxDB {
     }
 
     fn storage_maintenance_stats(&self) -> Option<StorageMaintenanceStats> {
-        Some(self.storage.storage_maintenance_stats())
+        self.storage.storage_maintenance_stats()
     }
 
     fn storage_paths(&self) -> Vec<PathBuf> {

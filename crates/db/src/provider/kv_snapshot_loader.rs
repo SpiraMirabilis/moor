@@ -12,7 +12,6 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use byteview::ByteView;
-use fjall::{Readable, Slice};
 use std::cmp::Ordering;
 use uuid::Uuid;
 
@@ -20,12 +19,13 @@ use crate::{
     EntityMetadataKey, PropertyKey, StringHolder, VerbKey,
     model::ObjectUuidKey,
     provider::{
-        fjall_provider::{FjallCodec, decode_fjall_value, split_fjall_value},
+        kv_provider::{KvCodec, decode_kv_value, split_kv_value},
         property_value_store::{
             PROPERTY_VALUE_CHAIN_LIMITS, PropertyValueScan, property_value_record_bounds,
             reconstruct_property_value,
         },
     },
+    storage::{EngineSnapshot, KeyRange, KvIter, TableId},
     tx::{EncodeFor, Error, Timestamp},
 };
 use moor_common::{
@@ -43,36 +43,36 @@ use moor_var::{NOTHING, Obj, Symbol, Var, program::ProgramType};
 use planus::ReadAsRoot;
 use zerocopy::IntoBytes;
 
-/// A snapshot-based implementation of LoaderInterface for read-only database access
-pub struct FjallSnapshotLoader {
-    pub snapshot: fjall::Snapshot,
-    pub object_location_keyspace: fjall::Keyspace,
-    pub object_flags_keyspace: fjall::Keyspace,
-    pub object_parent_keyspace: fjall::Keyspace,
-    pub object_owner_keyspace: fjall::Keyspace,
-    pub object_name_keyspace: fjall::Keyspace,
-    pub object_verbdefs_keyspace: fjall::Keyspace,
-    pub object_verbs_keyspace: fjall::Keyspace,
-    pub object_propdefs_keyspace: fjall::Keyspace,
-    pub object_propvalues_keyspace: fjall::Keyspace,
-    pub object_propflags_keyspace: fjall::Keyspace,
-    pub entity_metadata_keyspace: fjall::Keyspace,
+/// A snapshot-based implementation of [`SnapshotInterface`] over any [`EngineSnapshot`].
+pub(crate) struct KvSnapshotLoader {
+    pub snapshot: Box<dyn EngineSnapshot>,
+    pub object_location_table: TableId,
+    pub object_flags_table: TableId,
+    pub object_parent_table: TableId,
+    pub object_owner_table: TableId,
+    pub object_name_table: TableId,
+    pub object_verbdefs_table: TableId,
+    pub object_verbs_table: TableId,
+    pub object_propdefs_table: TableId,
+    pub object_propvalues_table: TableId,
+    pub object_propflags_table: TableId,
+    pub entity_metadata_table: TableId,
 }
 
-struct FjallSnapshotExportSession {
+struct KvSnapshotExportSession<'a> {
     metadata: Vec<SnapshotExportMetadata>,
-    flags: ObjectRelationCursor<BitEnum<moor_common::model::ObjFlag>>,
-    owners: ObjectRelationCursor<Obj>,
+    flags: ObjectRelationCursor<'a, BitEnum<moor_common::model::ObjFlag>>,
+    owners: ObjectRelationCursor<'a, Obj>,
     parents: SortedObjectRelation<Obj>,
     ancestry: ObjectAncestryIndex,
-    locations: ObjectRelationCursor<Obj>,
-    names: ObjectRelationCursor<StringHolder>,
-    verbdefs: ObjectRelationCursor<Vec<SnapshotVerbDefinition>>,
+    locations: ObjectRelationCursor<'a, Obj>,
+    names: ObjectRelationCursor<'a, StringHolder>,
+    verbdefs: ObjectRelationCursor<'a, Vec<SnapshotVerbDefinition>>,
     propdefs: PropertyDefinitionIndex,
-    programs: RelationCursor<VerbKey, ProgramType>,
-    values: PropertyValueCursor,
-    permissions: RelationCursor<PropertyKey, PropPerms>,
-    entity_metadata: ObjectMetadataCursor,
+    programs: RelationCursor<'a, VerbKey, ProgramType>,
+    values: PropertyValueCursor<'a>,
+    permissions: RelationCursor<'a, PropertyKey, PropPerms>,
+    entity_metadata: ObjectMetadataCursor<'a>,
     property_uuid_scratch: Vec<Uuid>,
     property_work: ExportPropertyWork,
 }
@@ -422,37 +422,38 @@ fn object_order_key(bytes: &[u8]) -> Result<ObjectOrderKey, WorldStateError> {
         .map_err(|_| WorldStateError::DatabaseError("Invalid object relation key".to_string()))
 }
 
-struct RelationCursor<K, V> {
-    iter: fjall::Iter,
+struct RelationCursor<'a, K, V> {
+    iter: Box<dyn KvIter + 'a>,
     pending: Option<(ObjectOrderKey, K, V)>,
-    decode_value: fn(Slice) -> Result<V, Error>,
+    decode_value: fn(ByteView) -> Result<V, Error>,
 }
 
-impl<K, V> RelationCursor<K, V>
+impl<'a, K, V> RelationCursor<'a, K, V>
 where
-    FjallCodec: EncodeFor<K, Stored = ByteView>,
+    KvCodec: EncodeFor<K, Stored = ByteView>,
 {
     fn with_decoder(
-        snapshot: &fjall::Snapshot,
-        keyspace: &fjall::Keyspace,
-        decode_value: fn(Slice) -> Result<V, Error>,
-    ) -> Self {
-        Self {
-            iter: snapshot.iter(keyspace),
+        snapshot: &'a dyn EngineSnapshot,
+        table: TableId,
+        decode_value: fn(ByteView) -> Result<V, Error>,
+    ) -> Result<Self, WorldStateError> {
+        let iter = snapshot
+            .range(table, KeyRange::All)
+            .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+        Ok(Self {
+            iter,
             pending: None,
             decode_value,
-        }
+        })
     }
 
     fn next_entry(&mut self) -> Result<Option<(ObjectOrderKey, K, V)>, WorldStateError> {
         let Some(entry) = self.iter.next() else {
             return Ok(None);
         };
-        let (key, value) = entry
-            .into_inner()
-            .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+        let (key, value) = entry.map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
         let order_key = object_order_key(key.as_ref())?;
-        let key = <FjallCodec as EncodeFor<K>>::decode(&FjallCodec, ByteView::from(key))
+        let key = <KvCodec as EncodeFor<K>>::decode(&KvCodec, key)
             .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
         let value = (self.decode_value)(value)
             .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
@@ -460,22 +461,22 @@ where
     }
 }
 
-impl<K, V> RelationCursor<K, V>
+impl<'a, K, V> RelationCursor<'a, K, V>
 where
-    FjallCodec: EncodeFor<K, Stored = ByteView> + EncodeFor<V, Stored = ByteView>,
+    KvCodec: EncodeFor<K, Stored = ByteView> + EncodeFor<V, Stored = ByteView>,
 {
-    fn new(snapshot: &fjall::Snapshot, keyspace: &fjall::Keyspace) -> Self {
-        Self::with_decoder(snapshot, keyspace, |value| {
-            decode_fjall_value(value).map(|(_, value)| value)
+    fn new(snapshot: &'a dyn EngineSnapshot, table: TableId) -> Result<Self, WorldStateError> {
+        Self::with_decoder(snapshot, table, |value| {
+            decode_kv_value(value).map(|(_, value)| value)
         })
     }
 }
 
-type ObjectRelationCursor<T> = RelationCursor<Obj, T>;
+type ObjectRelationCursor<'a, T> = RelationCursor<'a, Obj, T>;
 
-impl<T> RelationCursor<Obj, T>
+impl<T> RelationCursor<'_, Obj, T>
 where
-    FjallCodec: EncodeFor<Obj, Stored = ByteView>,
+    KvCodec: EncodeFor<Obj, Stored = ByteView>,
 {
     fn next(&mut self) -> Result<Option<(ObjectOrderKey, Obj, T)>, WorldStateError> {
         if self.pending.is_some() {
@@ -503,10 +504,10 @@ where
     }
 }
 
-impl<K, T> RelationCursor<K, T>
+impl<K, T> RelationCursor<'_, K, T>
 where
     K: ObjectUuidKey,
-    FjallCodec: EncodeFor<K, Stored = ByteView>,
+    KvCodec: EncodeFor<K, Stored = ByteView>,
 {
     fn take_object(&mut self, target: &ObjectOrderKey) -> Result<UuidValues<T>, WorldStateError> {
         let mut values = Vec::new();
@@ -530,17 +531,20 @@ where
     }
 }
 
-struct PropertyValueCursor {
-    scan: PropertyValueScan,
+struct PropertyValueCursor<'a> {
+    scan: PropertyValueScan<'a>,
     pending: Option<(ObjectOrderKey, PropertyKey, Var)>,
 }
 
-impl PropertyValueCursor {
-    fn new(snapshot: &fjall::Snapshot, keyspace: &fjall::Keyspace) -> Self {
-        Self {
-            scan: PropertyValueScan::new(snapshot.iter(keyspace), PROPERTY_VALUE_CHAIN_LIMITS),
+impl<'a> PropertyValueCursor<'a> {
+    fn new(snapshot: &'a dyn EngineSnapshot, table: TableId) -> Result<Self, WorldStateError> {
+        let iter = snapshot
+            .range(table, KeyRange::All)
+            .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+        Ok(Self {
+            scan: PropertyValueScan::new(iter, PROPERTY_VALUE_CHAIN_LIMITS),
             pending: None,
-        }
+        })
     }
 
     fn next_entry(
@@ -585,8 +589,8 @@ struct SnapshotVerbDefinition {
     flags: BitEnum<VerbFlag>,
 }
 
-fn decode_snapshot_verbdefs(value: Slice) -> Result<Vec<SnapshotVerbDefinition>, Error> {
-    let (_timestamp, payload) = split_fjall_value(value)?;
+fn decode_snapshot_verbdefs(value: ByteView) -> Result<Vec<SnapshotVerbDefinition>, Error> {
+    let (_timestamp, payload) = split_kv_value(value)?;
     let definitions = moor_schema::common::VerbDefsRef::read_as_root(&payload)
         .map_err(|_| Error::EncodingFailure)?;
     definitions
@@ -668,17 +672,20 @@ struct SelectedObjectMetadata {
     values: Vec<(Symbol, Var)>,
 }
 
-struct ObjectMetadataCursor {
-    iter: fjall::Iter,
+struct ObjectMetadataCursor<'a> {
+    iter: Box<dyn KvIter + 'a>,
     pending: Option<(ObjectOrderKey, EntityMetadataKey, Var)>,
 }
 
-impl ObjectMetadataCursor {
-    fn new(snapshot: &fjall::Snapshot, keyspace: &fjall::Keyspace) -> Self {
-        Self {
-            iter: snapshot.iter(keyspace),
+impl<'a> ObjectMetadataCursor<'a> {
+    fn new(snapshot: &'a dyn EngineSnapshot, table: TableId) -> Result<Self, WorldStateError> {
+        let iter = snapshot
+            .range(table, KeyRange::All)
+            .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+        Ok(Self {
+            iter,
             pending: None,
-        }
+        })
     }
 
     fn next_entry(
@@ -687,15 +694,13 @@ impl ObjectMetadataCursor {
         let Some(entry) = self.iter.next() else {
             return Ok(None);
         };
-        let (key, value) = entry
-            .into_inner()
-            .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+        let (key, value) = entry.map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
         let order_key = object_order_key(key.as_ref())?;
-        let key = FjallCodec
-            .decode(ByteView::from(key))
+        let key = KvCodec
+            .decode(key)
             .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
         let (_timestamp, value) =
-            decode_fjall_value(value).map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+            decode_kv_value(value).map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
         Ok(Some((order_key, key, value)))
     }
 
@@ -858,15 +863,12 @@ fn collect_export_properties(
     Ok(properties)
 }
 
-impl SnapshotInterface for FjallSnapshotLoader {
+impl SnapshotInterface for KvSnapshotLoader {
     fn begin_export(
         &self,
         metadata_keys: &[Symbol],
     ) -> Result<Box<dyn SnapshotExportSession + '_>, WorldStateError> {
-        Ok(Box::new(FjallSnapshotExportSession::new(
-            self,
-            metadata_keys,
-        )?))
+        Ok(Box::new(KvSnapshotExportSession::new(self, metadata_keys)?))
     }
 
     fn get_object(&self, objid: &Obj) -> Result<ObjAttrs, WorldStateError> {
@@ -896,7 +898,9 @@ impl SnapshotInterface for FjallSnapshotLoader {
     }
 
     fn get_object_metadata(&self, objid: &Obj) -> Result<Vec<(Symbol, Var)>, WorldStateError> {
-        self.metadata_scan(|metadata_key| metadata_key.is_object_key_for(*objid))
+        self.metadata_scan_for_obj(*objid, |metadata_key| {
+            metadata_key.is_object_key_for(*objid)
+        })
     }
 
     fn get_property_metadata(
@@ -904,7 +908,9 @@ impl SnapshotInterface for FjallSnapshotLoader {
         objid: &Obj,
         uuid: Uuid,
     ) -> Result<Vec<(Symbol, Var)>, WorldStateError> {
-        self.metadata_scan(|metadata_key| metadata_key.is_property_key_for(*objid, uuid))
+        self.metadata_scan_for_obj(*objid, |metadata_key| {
+            metadata_key.is_property_key_for(*objid, uuid)
+        })
     }
 
     fn get_verb_metadata(
@@ -912,7 +918,9 @@ impl SnapshotInterface for FjallSnapshotLoader {
         objid: &Obj,
         uuid: Uuid,
     ) -> Result<Vec<(Symbol, Var)>, WorldStateError> {
-        self.metadata_scan(|metadata_key| metadata_key.is_verb_key_for(*objid, uuid))
+        self.metadata_scan_for_obj(*objid, |metadata_key| {
+            metadata_key.is_verb_key_for(*objid, uuid)
+        })
     }
 
     fn get_property_snapshots(&self, this: &Obj) -> Result<Vec<PropertySnapshot>, WorldStateError> {
@@ -927,7 +935,7 @@ impl SnapshotInterface for FjallSnapshotLoader {
                 let key = PropertyKey::new(this, uuid);
                 let value = self.get_property_value(&key)?;
                 let permissions = self.get_from_snapshot::<PropertyKey, PropPerms>(
-                    &self.object_propflags_keyspace,
+                    self.object_propflags_table,
                     &key,
                 )?;
                 let metadata = self.get_property_metadata(this, uuid)?;
@@ -950,7 +958,7 @@ impl SnapshotInterface for FjallSnapshotLoader {
     }
 }
 
-impl FjallSnapshotLoader {
+impl KvSnapshotLoader {
     fn collect_export_metadata(
         &self,
         keys: &[Symbol],
@@ -995,13 +1003,15 @@ impl FjallSnapshotLoader {
         keys: &[Symbol],
     ) -> Result<Vec<SelectedObjectMetadata>, WorldStateError> {
         let mut selected = Vec::<SelectedObjectMetadata>::new();
-        for entry in self.snapshot.iter(&self.entity_metadata_keyspace) {
-            let (key, value) = entry
-                .into_inner()
-                .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+        let iter = self
+            .snapshot
+            .range(self.entity_metadata_table, KeyRange::All)
+            .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+        for entry in iter {
+            let (key, value) = entry.map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
             let order_key = object_order_key(key.as_ref())?;
-            let metadata_key: EntityMetadataKey = FjallCodec
-                .decode(ByteView::from(key))
+            let metadata_key: EntityMetadataKey = KvCodec
+                .decode(key)
                 .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
             if !metadata_key.is_object() || !keys.contains(&metadata_key.key()) {
                 continue;
@@ -1026,66 +1036,61 @@ impl FjallSnapshotLoader {
     }
 
     fn read_object_ids(&self) -> Result<Vec<(ObjectOrderKey, Obj)>, WorldStateError> {
-        self.snapshot
-            .iter(&self.object_flags_keyspace)
-            .map(|entry| {
-                let (key, _) = entry
-                    .into_inner()
-                    .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
-                let order_key = object_order_key(key.as_ref())?;
-                let object = FjallCodec
-                    .decode(ByteView::from(key))
-                    .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
-                Ok((order_key, object))
-            })
-            .collect()
+        let iter = self
+            .snapshot
+            .range(self.object_flags_table, KeyRange::All)
+            .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+        iter.map(|entry| {
+            let (key, _) = entry.map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+            let order_key = object_order_key(key.as_ref())?;
+            let object = KvCodec
+                .decode(key)
+                .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+            Ok((order_key, object))
+        })
+        .collect()
     }
 }
 
-impl FjallSnapshotExportSession {
+impl<'a> KvSnapshotExportSession<'a> {
     fn new(
-        loader: &FjallSnapshotLoader,
+        loader: &'a KvSnapshotLoader,
         metadata_keys: &[Symbol],
     ) -> Result<Self, WorldStateError> {
-        let parents = loader.read_object_relation(&loader.object_parent_keyspace)?;
+        let parents = loader.read_object_relation(loader.object_parent_table)?;
         let metadata = loader.collect_export_metadata(metadata_keys, &parents)?;
         let ancestry = ObjectAncestryIndex::new(metadata.iter().map(|entry| entry.oid), &parents)?;
         let propdefs = PropertyDefinitionIndex::new(
-            loader.read_object_relation(&loader.object_propdefs_keyspace)?,
+            loader.read_object_relation(loader.object_propdefs_table)?,
             &ancestry,
         )?;
+        let snapshot = loader.snapshot.as_ref();
 
         Ok(Self {
             metadata,
-            flags: ObjectRelationCursor::new(&loader.snapshot, &loader.object_flags_keyspace),
-            owners: ObjectRelationCursor::new(&loader.snapshot, &loader.object_owner_keyspace),
+            flags: ObjectRelationCursor::new(snapshot, loader.object_flags_table)?,
+            owners: ObjectRelationCursor::new(snapshot, loader.object_owner_table)?,
             parents,
             ancestry,
-            locations: ObjectRelationCursor::new(
-                &loader.snapshot,
-                &loader.object_location_keyspace,
-            ),
-            names: ObjectRelationCursor::new(&loader.snapshot, &loader.object_name_keyspace),
+            locations: ObjectRelationCursor::new(snapshot, loader.object_location_table)?,
+            names: ObjectRelationCursor::new(snapshot, loader.object_name_table)?,
             verbdefs: ObjectRelationCursor::with_decoder(
-                &loader.snapshot,
-                &loader.object_verbdefs_keyspace,
+                snapshot,
+                loader.object_verbdefs_table,
                 decode_snapshot_verbdefs,
-            ),
+            )?,
             propdefs,
-            programs: RelationCursor::new(&loader.snapshot, &loader.object_verbs_keyspace),
-            values: PropertyValueCursor::new(&loader.snapshot, &loader.object_propvalues_keyspace),
-            permissions: RelationCursor::new(&loader.snapshot, &loader.object_propflags_keyspace),
-            entity_metadata: ObjectMetadataCursor::new(
-                &loader.snapshot,
-                &loader.entity_metadata_keyspace,
-            ),
+            programs: RelationCursor::new(snapshot, loader.object_verbs_table)?,
+            values: PropertyValueCursor::new(snapshot, loader.object_propvalues_table)?,
+            permissions: RelationCursor::new(snapshot, loader.object_propflags_table)?,
+            entity_metadata: ObjectMetadataCursor::new(snapshot, loader.entity_metadata_table)?,
             property_uuid_scratch: Vec::new(),
             property_work: ExportPropertyWork::default(),
         })
     }
 }
 
-impl SnapshotExportSession for FjallSnapshotExportSession {
+impl SnapshotExportSession for KvSnapshotExportSession<'_> {
     fn metadata(&self) -> &[SnapshotExportMetadata] {
         &self.metadata
     }
@@ -1156,21 +1161,22 @@ impl SnapshotExportSession for FjallSnapshotExportSession {
     }
 }
 
-impl FjallSnapshotLoader {
+impl KvSnapshotLoader {
     fn read_object_relation<Codomain>(
         &self,
-        keyspace: &fjall::Keyspace,
+        table: TableId,
     ) -> Result<SortedObjectRelation<Codomain>, WorldStateError>
     where
-        FjallCodec: EncodeFor<Codomain, Stored = ByteView>,
+        KvCodec: EncodeFor<Codomain, Stored = ByteView>,
     {
         let mut entries = Vec::new();
-        for entry in self.snapshot.iter(keyspace) {
-            let (key, value) = entry
-                .into_inner()
-                .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
-            let object = <FjallCodec as EncodeFor<Obj>>::decode(&FjallCodec, ByteView::from(key))
-                .map_err(|_| {
+        let iter = self
+            .snapshot
+            .range(table, KeyRange::All)
+            .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+        for entry in iter {
+            let (key, value) = entry.map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+            let object = <KvCodec as EncodeFor<Obj>>::decode(&KvCodec, key).map_err(|_| {
                 WorldStateError::DatabaseError("Failed to decode object ID".to_string())
             })?;
             let (_timestamp, value) = self
@@ -1182,30 +1188,30 @@ impl FjallSnapshotLoader {
         Ok(SortedObjectRelation { entries })
     }
 
-    /// Helper method to decode a value from a snapshot using FjallCodec
-    fn decode<Codomain>(&self, user_value: Slice) -> Result<(Timestamp, Codomain), Error>
+    /// Helper method to decode a value from a snapshot using [`KvCodec`].
+    fn decode<Codomain>(&self, user_value: ByteView) -> Result<(Timestamp, Codomain), Error>
     where
-        FjallCodec: EncodeFor<Codomain, Stored = ByteView>,
+        KvCodec: EncodeFor<Codomain, Stored = ByteView>,
     {
-        decode_fjall_value(user_value)
+        decode_kv_value(user_value)
     }
 
-    /// Helper method to get a value from a snapshot using FjallCodec
+    /// Helper method to get a value from a snapshot using [`KvCodec`].
     fn get_from_snapshot<Domain, Codomain>(
         &self,
-        keyspace: &fjall::Keyspace,
+        table: TableId,
         domain: &Domain,
     ) -> Result<Option<Codomain>, WorldStateError>
     where
-        FjallCodec: EncodeFor<Domain, Stored = ByteView> + EncodeFor<Codomain, Stored = ByteView>,
+        KvCodec: EncodeFor<Domain, Stored = ByteView> + EncodeFor<Codomain, Stored = ByteView>,
     {
-        let key = FjallCodec
+        let key = KvCodec
             .encode(domain)
             .map_err(|_| WorldStateError::DatabaseError("Failed to encode domain".to_string()))?;
 
         let result_opt = self
             .snapshot
-            .get(keyspace, key)
+            .get(table, key.as_ref())
             .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
         let Some(result) = result_opt else {
             return Ok(None);
@@ -1219,12 +1225,15 @@ impl FjallSnapshotLoader {
 
     fn get_property_value(&self, property: &PropertyKey) -> Result<Option<Var>, WorldStateError> {
         let (start, end) = property_value_record_bounds(property);
-        let reconstructed = reconstruct_property_value(
-            self.snapshot
-                .range(&self.object_propvalues_keyspace, start..=end),
-            PROPERTY_VALUE_CHAIN_LIMITS,
-        )
-        .map_err(|error| WorldStateError::DatabaseError(error.to_string()))?;
+        let records = self
+            .snapshot
+            .range(
+                self.object_propvalues_table,
+                KeyRange::Inclusive(ByteView::from(&start[..]), ByteView::from(&end[..])),
+            )
+            .map_err(|error| WorldStateError::DatabaseError(error.to_string()))?;
+        let reconstructed = reconstruct_property_value(records, PROPERTY_VALUE_CHAIN_LIMITS)
+            .map_err(|error| WorldStateError::DatabaseError(error.to_string()))?;
         let Some((stored_property, reconstructed)) = reconstructed else {
             return Ok(None);
         };
@@ -1236,22 +1245,22 @@ impl FjallSnapshotLoader {
         Ok(Some(reconstructed.value))
     }
 
-    // Individual getter methods for each keyspace
+    // Individual getter methods for each table
     fn get_object_owner(&self, objid: &Obj) -> Result<Obj, WorldStateError> {
         Ok(self
-            .get_from_snapshot::<Obj, Obj>(&self.object_owner_keyspace, objid)?
+            .get_from_snapshot::<Obj, Obj>(self.object_owner_table, objid)?
             .unwrap_or(NOTHING))
     }
 
     fn get_object_parent(&self, objid: &Obj) -> Result<Obj, WorldStateError> {
         Ok(self
-            .get_from_snapshot::<Obj, Obj>(&self.object_parent_keyspace, objid)?
+            .get_from_snapshot::<Obj, Obj>(self.object_parent_table, objid)?
             .unwrap_or(NOTHING))
     }
 
     fn get_object_location(&self, objid: &Obj) -> Result<Obj, WorldStateError> {
         Ok(self
-            .get_from_snapshot::<Obj, Obj>(&self.object_location_keyspace, objid)?
+            .get_from_snapshot::<Obj, Obj>(self.object_location_table, objid)?
             .unwrap_or(NOTHING))
     }
 
@@ -1261,7 +1270,7 @@ impl FjallSnapshotLoader {
     ) -> Result<BitEnum<moor_common::model::ObjFlag>, WorldStateError> {
         Ok(self
             .get_from_snapshot::<Obj, BitEnum<moor_common::model::ObjFlag>>(
-                &self.object_flags_keyspace,
+                self.object_flags_table,
                 objid,
             )?
             .unwrap_or_default())
@@ -1269,14 +1278,14 @@ impl FjallSnapshotLoader {
 
     fn get_object_name(&self, objid: &Obj) -> Result<String, WorldStateError> {
         let name_holder = self
-            .get_from_snapshot::<Obj, StringHolder>(&self.object_name_keyspace, objid)?
+            .get_from_snapshot::<Obj, StringHolder>(self.object_name_table, objid)?
             .ok_or(WorldStateError::ObjectNotFound(ObjectRef::Id(*objid)))?;
         Ok(name_holder.0)
     }
 
     fn get_verbs(&self, objid: &Obj) -> Result<VerbDefs, WorldStateError> {
         Ok(self
-            .get_from_snapshot::<Obj, VerbDefs>(&self.object_verbdefs_keyspace, objid)?
+            .get_from_snapshot::<Obj, VerbDefs>(self.object_verbdefs_table, objid)?
             .unwrap_or(VerbDefs::empty()))
     }
 
@@ -1286,13 +1295,13 @@ impl FjallSnapshotLoader {
         uuid: Uuid,
     ) -> Result<ProgramType, WorldStateError> {
         let key = VerbKey::new(objid, uuid);
-        self.get_from_snapshot::<VerbKey, ProgramType>(&self.object_verbs_keyspace, &key)?
+        self.get_from_snapshot::<VerbKey, ProgramType>(self.object_verbs_table, &key)?
             .ok_or_else(|| WorldStateError::VerbNotFound(*objid, uuid.to_string()))
     }
 
     fn get_properties(&self, objid: &Obj) -> Result<PropDefs, WorldStateError> {
         Ok(self
-            .get_from_snapshot::<Obj, PropDefs>(&self.object_propdefs_keyspace, objid)?
+            .get_from_snapshot::<Obj, PropDefs>(self.object_propdefs_table, objid)?
             .unwrap_or_else(PropDefs::empty))
     }
 
@@ -1307,8 +1316,8 @@ impl FjallSnapshotLoader {
         let value = self.get_property_value(&key)?;
 
         // Get property permissions - if not found, this property doesn't exist on this object
-        let Some(perms) = self
-            .get_from_snapshot::<PropertyKey, PropPerms>(&self.object_propflags_keyspace, &key)?
+        let Some(perms) =
+            self.get_from_snapshot::<PropertyKey, PropPerms>(self.object_propflags_table, &key)?
         else {
             return Err(WorldStateError::PropertyNotFound(*obj, uuid.to_string()));
         };
@@ -1316,21 +1325,29 @@ impl FjallSnapshotLoader {
         Ok((value, perms))
     }
 
-    fn metadata_scan<F>(&self, predicate: F) -> Result<Vec<(Symbol, Var)>, WorldStateError>
+    fn metadata_scan_for_obj<F>(
+        &self,
+        objid: Obj,
+        predicate: F,
+    ) -> Result<Vec<(Symbol, Var)>, WorldStateError>
     where
         F: Fn(&EntityMetadataKey) -> bool,
     {
         let mut values = Vec::new();
+        let iter = self
+            .snapshot
+            .range(
+                self.entity_metadata_table,
+                KeyRange::Prefix(ByteView::from(objid.as_bytes())),
+            )
+            .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
 
-        for entry in self.snapshot.iter(&self.entity_metadata_keyspace) {
-            let (key, value) = entry
-                .into_inner()
-                .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
+        for entry in iter {
+            let (key, value) = entry.map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
 
-            let metadata_key: EntityMetadataKey =
-                FjallCodec.decode(ByteView::from(key)).map_err(|_| {
-                    WorldStateError::DatabaseError("Failed to decode metadata key".to_string())
-                })?;
+            let metadata_key: EntityMetadataKey = KvCodec.decode(key).map_err(|_| {
+                WorldStateError::DatabaseError("Failed to decode metadata key".to_string())
+            })?;
 
             if !predicate(&metadata_key) {
                 continue;
@@ -1357,7 +1374,7 @@ impl FjallSnapshotLoader {
 
         // Walk up the parent chain
         while let Some(parent) =
-            self.get_from_snapshot::<Obj, Obj>(&self.object_parent_keyspace, &current)?
+            self.get_from_snapshot::<Obj, Obj>(self.object_parent_table, &current)?
         {
             if parent == current {
                 // Avoid infinite loops in case of self-parenting

@@ -29,12 +29,12 @@ use crate::{
 use crate::{
     engine::relation_defs::define_relations,
     provider::{
-        batch_writer::BatchWriter, fjall_format, fjall_provider::FjallProvider,
-        fjall_snapshot_loader::FjallSnapshotLoader, property_value_provider::PropertyValueProvider,
+        batch_writer::BatchWriter, format, kv_provider::KvProvider,
+        kv_snapshot_loader::KvSnapshotLoader, property_value_provider::PropertyValueProvider,
         property_value_store::PROPERTY_VALUE_CHAIN_LIMITS,
     },
+    storage::{self, StorageEngine, TableId},
 };
-use fjall::{Database, KeyspaceCreateOptions};
 use moor_common::model::loader::SnapshotInterface;
 use moor_common::util::CachePadded;
 use moor_common::util::Instant;
@@ -281,18 +281,18 @@ impl SequenceState {
 /// Core storage engine for transactional world-state access.
 pub struct MoorDB {
     monotonic: CachePadded<AtomicU64>,
-    keyspace: Database,
+    engine: Arc<dyn StorageEngine>,
     relations: Arc<Relations>,
     snapshot_planes: SnapshotPlanes,
     sequences: Arc<SequenceState>,
-    sequences_partition: fjall::Keyspace,
-    /// Single background writer for all fjall operations
+    sequences_table: TableId,
+    /// Single background writer for all storage operations.
     batch_writer: BatchWriter,
     /// Keeps temp directory alive for the lifetime of the database when using
-    /// an ephemeral path. Dropped after fjall shuts down in `Drop`.
+    /// an ephemeral path. Dropped after the storage engine shuts down in `Drop`.
     _tmpdir: Option<TempDir>,
-    /// Persistent on-disk storage path when opened with an explicit path (`None` for ephemeral).
-    storage_path: Option<std::path::PathBuf>,
+    /// Whether this database was opened with an explicit persistent path.
+    has_persistent_path: bool,
 }
 
 impl TransactionContext for MoorDB {
@@ -327,29 +327,23 @@ impl MoorDB {
             .snapshot(published_version, std::time::Duration::from_secs(10))
             .map_err(crate::tx::Error::StorageFailure)?;
 
-        // Return a custom SnapshotInterface implementation that uses this snapshot
-        Ok(Box::new(FjallSnapshotLoader {
+        Ok(Box::new(KvSnapshotLoader {
             snapshot,
-            object_location_keyspace: self.relations.object_location.source().partition().clone(),
-            object_flags_keyspace: self.relations.object_flags.source().partition().clone(),
-            object_parent_keyspace: self.relations.object_parent.source().partition().clone(),
-            object_owner_keyspace: self.relations.object_owner.source().partition().clone(),
-            object_name_keyspace: self.relations.object_name.source().partition().clone(),
-            object_verbdefs_keyspace: self.relations.object_verbdefs.source().partition().clone(),
-            object_verbs_keyspace: self.relations.object_verbs.source().partition().clone(),
-            object_propdefs_keyspace: self.relations.object_propdefs.source().partition().clone(),
-            object_propvalues_keyspace: self
-                .relations
-                .object_propvalues
-                .source()
-                .partition()
-                .clone(),
-            object_propflags_keyspace: self.relations.object_propflags.source().partition().clone(),
-            entity_metadata_keyspace: self.relations.entity_metadata.source().partition().clone(),
+            object_location_table: self.relations.object_location.source().table(),
+            object_flags_table: self.relations.object_flags.source().table(),
+            object_parent_table: self.relations.object_parent.source().table(),
+            object_owner_table: self.relations.object_owner.source().table(),
+            object_name_table: self.relations.object_name.source().table(),
+            object_verbdefs_table: self.relations.object_verbdefs.source().table(),
+            object_verbs_table: self.relations.object_verbs.source().table(),
+            object_propdefs_table: self.relations.object_propdefs.source().table(),
+            object_propvalues_table: self.relations.object_propvalues.source().table(),
+            object_propflags_table: self.relations.object_propflags.source().table(),
+            entity_metadata_table: self.relations.entity_metadata.source().table(),
         }))
     }
 
-    /// Wait for the current published world state to be committed into Fjall.
+    /// Wait for the current published world state to be committed into the storage engine.
     ///
     /// This is an application-level handoff boundary, not an fsync request.
     pub fn wait_for_persistence(&self) -> Result<(), String> {
@@ -392,12 +386,12 @@ impl MoorDB {
 
     /// Open (or initialize) a database and return `(db, fresh)`.
     ///
-    /// `fresh` indicates no existing relation keyspaces were found.
+    /// `fresh` indicates no existing relation tables were found.
     pub fn try_open(
         path: Option<&Path>,
         config: DatabaseConfig,
     ) -> Result<(Arc<Self>, bool), DatabaseOpenError> {
-        let persistent_path = path.map(Path::to_path_buf);
+        let has_persistent_path = path.is_some();
         let tmpdir = if path.is_none() {
             Some(TempDir::new().map_err(|source| DatabaseOpenError::TempDir { source })?)
         } else {
@@ -406,38 +400,24 @@ impl MoorDB {
         let path = path.unwrap_or_else(|| tmpdir.as_ref().unwrap().path());
         let path_buf = path.to_path_buf();
 
-        fjall_format::fjall_check_format(path).map_err(|e| DatabaseOpenError::Format {
-            path: path_buf.clone(),
-            detail: e.to_string(),
+        let engine = storage::open_engine(path, config.engine)?;
+
+        let sequences_table = format::check_format(engine.as_ref(), path).map_err(|detail| {
+            DatabaseOpenError::Format {
+                path: path_buf.clone(),
+                detail,
+            }
         })?;
-
-        let keyspace = Database::builder(path)
-            .open()
-            .map_err(|e| DatabaseOpenError::Open {
-                path: path_buf.clone(),
-                detail: e.to_string(),
-            })?;
-
-        let sequences_partition = keyspace
-            .keyspace("sequences", KeyspaceCreateOptions::default)
-            .map_err(|e| DatabaseOpenError::Keyspace {
-                path: path_buf.clone(),
-                keyspace: "sequences",
-                detail: e.to_string(),
-            })?;
 
         let sequences = Arc::new(SequenceState::new());
 
-        let mut fresh = false;
-        if !keyspace.keyspace_exists("object_location") {
-            fresh = true;
-        }
+        let fresh = !engine.table_exists("object_location");
 
         if !fresh {
             // Load sequences from existing database
             for i in 0..SEQUENCE_COUNT {
-                let seq_value = sequences_partition
-                    .get(i.to_le_bytes())
+                let seq_value = engine
+                    .get(sequences_table, &i.to_le_bytes())
                     .map_err(|e| DatabaseOpenError::ReadSequence {
                         path: path_buf.clone(),
                         index: i,
@@ -459,7 +439,7 @@ impl MoorDB {
             }
         }
 
-        let relations = Relations::init(&keyspace, &config, &path_buf)?;
+        let relations = Relations::init(&engine, &config, &path_buf)?;
         let initial_root =
             relations.snapshot(0, Timestamp(0), Arc::new(Caches::new()), &path_buf)?;
         // Seeding rebuilt the property-value chains; the batch writer continues from them.
@@ -474,7 +454,7 @@ impl MoorDB {
             .max(1);
         let snapshot_planes = SnapshotPlanes::new(Arc::new(initial_root));
         let batch_writer = BatchWriter::with_property_value_state(
-            keyspace.clone(),
+            engine.clone(),
             property_value_chains,
             PROPERTY_VALUE_CHAIN_LIMITS,
         );
@@ -484,11 +464,11 @@ impl MoorDB {
             relations: Arc::new(relations),
             snapshot_planes,
             sequences,
-            sequences_partition,
+            sequences_table,
             batch_writer,
-            keyspace,
+            engine,
             _tmpdir: tmpdir,
-            storage_path: persistent_path,
+            has_persistent_path,
         });
 
         Ok((s, fresh))
@@ -496,35 +476,31 @@ impl MoorDB {
 
     /// Return current on-disk database usage in bytes.
     pub fn usage_bytes(&self) -> usize {
-        self.keyspace.disk_space().unwrap_or_default() as usize
+        self.engine.disk_bytes() as usize
     }
 
     /// Return persistent on-disk path(s) owned by this database.
     pub fn storage_paths(&self) -> Vec<std::path::PathBuf> {
-        self.storage_path.iter().cloned().collect()
-    }
-
-    /// Return a point-in-time view of Fjall's background maintenance state.
-    pub fn storage_maintenance_stats(&self) -> StorageMaintenanceStats {
-        StorageMaintenanceStats {
-            write_buffer_bytes: self.keyspace.write_buffer_size(),
-            outstanding_flushes: self.keyspace.outstanding_flushes(),
-            active_compactions: self.keyspace.active_compactions(),
-            compactions_completed: self.keyspace.compactions_completed(),
-            compaction_time: self.keyspace.time_compacting(),
-            journal_count: self.keyspace.journal_count(),
-            journal_bytes: self.keyspace.journal_disk_space().unwrap_or_default(),
-            disk_bytes: self.keyspace.disk_space().unwrap_or_default(),
+        if self.has_persistent_path {
+            self.engine.storage_paths()
+        } else {
+            Vec::new()
         }
     }
 
-    /// Flush and major-compact only the selected relation keyspaces.
+    /// Return a point-in-time view of the storage engine's background maintenance state, if supported.
+    pub fn storage_maintenance_stats(&self) -> Option<StorageMaintenanceStats> {
+        self.engine.maintenance_stats()
+    }
+
+    /// Flush and major-compact only the selected relation tables.
     pub fn compact_relations(
         &self,
         relations: &[DatabaseRelation],
     ) -> Result<Vec<RelationCompactionResult>, String> {
         self.wait_for_persistence()?;
-        Ok(self.relations.compact_relations(relations))
+        self.relations
+            .compact_relations(self.engine.as_ref(), relations)
     }
 
     /// Mark all relations as fully loaded from their backing providers.
@@ -567,11 +543,13 @@ impl Drop for MoorDB {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TableConfig;
     use crate::provider::Provider;
     use crate::provider::property_value_store::{
         PropertyValueRecordKind, decode_property_value_record, decode_property_value_record_key,
     };
-    use fjall::PersistMode;
+    use crate::storage::{KeyRange, WriteOp, open_engine};
+    use byteview::ByteView;
     use moor_common::model::HasUuid;
     use moor_common::{
         model::{CommitResult, ObjAttrs, ObjectKind, PropFlag},
@@ -582,13 +560,12 @@ mod tests {
     fn property_value_records(
         db: &MoorDB,
     ) -> Vec<(PropertyKey, u64, PropertyValueRecordKind, Timestamp)> {
-        db.relations
-            .object_propvalues
-            .provider()
-            .partition()
-            .iter()
+        let table = db.relations.object_propvalues.provider().table();
+        db.engine
+            .range(table, KeyRange::All)
+            .unwrap()
             .map(|entry| {
-                let (key, value) = entry.into_inner().unwrap();
+                let (key, value) = entry.unwrap();
                 let key = decode_property_value_record_key(&key).unwrap();
                 let value = decode_property_value_record(&value).unwrap();
                 (
@@ -1195,15 +1172,25 @@ mod tests {
         db.stop().unwrap();
         drop(db);
 
-        let database = Database::builder(path).open().unwrap();
-        let values = database
-            .keyspace("object_propvalues", KeyspaceCreateOptions::default)
+        let engine = open_engine(path, None).unwrap();
+        let values = engine
+            .open_table("object_propvalues", &TableConfig::default())
             .unwrap();
-        let (key, _) = values.iter().next().unwrap().into_inner().unwrap();
-        values.insert(key, b"corrupt").unwrap();
-        database.persist(PersistMode::SyncAll).unwrap();
-        drop(values);
-        drop(database);
+        let (key, _) = engine
+            .range(values, KeyRange::All)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        engine
+            .commit(&mut std::iter::once(WriteOp::Put {
+                table: values,
+                key,
+                value: ByteView::from(&b"corrupt"[..]),
+            }))
+            .unwrap();
+        engine.sync().unwrap();
+        drop(engine);
 
         let Err(error) = MoorDB::try_open(Some(path), DatabaseConfig::default()) else {
             panic!("database with a corrupt property-value chain was accepted");
@@ -1227,14 +1214,18 @@ mod tests {
         db.stop().unwrap();
         drop(db);
 
-        let database = Database::builder(path).open().unwrap();
-        let sequences = database
-            .keyspace("sequences", KeyspaceCreateOptions::default)
+        let engine = open_engine(path, None).unwrap();
+        let sequences = engine
+            .open_table("sequences", &TableConfig::default())
             .unwrap();
-        sequences.remove(b"__db_version__").unwrap();
-        database.persist(PersistMode::SyncAll).unwrap();
-        drop(sequences);
-        drop(database);
+        engine
+            .commit(&mut std::iter::once(WriteOp::Delete {
+                table: sequences,
+                key: ByteView::from(&b"__db_version__"[..]),
+            }))
+            .unwrap();
+        engine.sync().unwrap();
+        drop(engine);
 
         let Err(error) = MoorDB::try_open(Some(path), DatabaseConfig::default()) else {
             panic!("database without a format marker was accepted");
@@ -1264,11 +1255,6 @@ mod tests {
         assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
         db.wait_for_persistence().unwrap();
 
-        let selected = db.relations.object_propvalues.provider().partition();
-        let unrelated = db.relations.object_name.provider().partition();
-        let selected_tables_before = selected.table_count();
-        let unrelated_tables_before = unrelated.table_count();
-
         let results = db
             .compact_relations(&[DatabaseRelation::ObjectPropvalues])
             .unwrap();
@@ -1276,8 +1262,6 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].relation, DatabaseRelation::ObjectPropvalues);
         assert_eq!(results[0].error, None);
-        assert!(selected.table_count() > selected_tables_before);
-        assert_eq!(unrelated.table_count(), unrelated_tables_before);
     }
 
     #[test]

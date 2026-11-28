@@ -29,9 +29,11 @@ use super::{
 };
 use crate::{
     PropertyKey, db_counters,
+    storage::{KeyRange, StorageEngine, TableId},
     tx::{Error, RelationIndex, Timestamp, WorkingSet},
 };
 use ahash::AHashMap;
+use byteview::ByteView;
 use moor_common::model::WorldStateTimerOp;
 use moor_var::Var;
 use std::sync::{Arc, Mutex};
@@ -41,16 +43,22 @@ type PropertyValueChains = AHashMap<PropertyKey, PropertyValueChain>;
 #[derive(Clone)]
 pub(crate) struct PropertyValueProvider {
     relation_name: &'static str,
-    fjall_keyspace: fjall::Keyspace,
+    engine: Arc<dyn StorageEngine>,
+    table: TableId,
     /// The chains the last seed rebuilt, until the batch writer takes them.
     seeded_chains: Arc<Mutex<PropertyValueChains>>,
 }
 
 impl PropertyValueProvider {
-    pub fn new(relation_name: &'static str, fjall_keyspace: fjall::Keyspace) -> Self {
+    pub fn new(
+        relation_name: &'static str,
+        engine: Arc<dyn StorageEngine>,
+        table: TableId,
+    ) -> Self {
         Self {
             relation_name,
-            fjall_keyspace,
+            engine,
+            table,
             seeded_chains: Arc::default(),
         }
     }
@@ -60,8 +68,8 @@ impl PropertyValueProvider {
         std::mem::take(&mut self.seeded_chains.lock().unwrap())
     }
 
-    pub fn partition(&self) -> &fjall::Keyspace {
-        &self.fjall_keyspace
+    pub fn table(&self) -> TableId {
+        self.table
     }
 }
 
@@ -77,7 +85,7 @@ impl RelationStorage<PropertyKey, Var> for PropertyValueProvider {
                 let object = prepared.property.obj();
                 let uuid = prepared.property.uuid();
                 BatchOp {
-                    partition: self.fjall_keyspace.clone(),
+                    table: self.table,
                     op_type: BatchOpType::PropertyValue(prepared),
                     source: BatchOpSource::Property {
                         relation: self.relation_name,
@@ -96,11 +104,12 @@ impl Provider<PropertyKey, Var> for PropertyValueProvider {
             .timers_hot
             .start(WorldStateTimerOp::ProviderTupleLoad);
         let (start, end) = property_value_record_bounds(domain);
-        let reconstructed = reconstruct_property_value(
-            self.fjall_keyspace.range(start..=end),
-            PROPERTY_VALUE_CHAIN_LIMITS,
-        )
-        .map_err(|error| Error::RetrievalFailure(error.to_string()))?;
+        let records = self.engine.range(
+            self.table,
+            KeyRange::Inclusive(ByteView::from(&start[..]), ByteView::from(&end[..])),
+        )?;
+        let reconstructed = reconstruct_property_value(records, PROPERTY_VALUE_CHAIN_LIMITS)
+            .map_err(|error| Error::RetrievalFailure(error.to_string()))?;
         let Some((property, reconstructed)) = reconstructed else {
             return Ok(None);
         };
@@ -129,8 +138,8 @@ impl Provider<PropertyKey, Var> for PropertyValueProvider {
         F: Fn(&PropertyKey, &Var) -> bool,
     {
         let mut result = Vec::new();
-        for entry in PropertyValueScan::new(self.fjall_keyspace.iter(), PROPERTY_VALUE_CHAIN_LIMITS)
-        {
+        let records = self.engine.range(self.table, KeyRange::All)?;
+        for entry in PropertyValueScan::new(records, PROPERTY_VALUE_CHAIN_LIMITS) {
             let (property, reconstructed) =
                 entry.map_err(|error| Error::RetrievalFailure(error.to_string()))?;
             if predicate(&property, &reconstructed.value) {
@@ -152,8 +161,8 @@ impl Provider<PropertyKey, Var> for PropertyValueProvider {
     fn seed(&self, index: &mut dyn RelationIndex<PropertyKey, Var>) -> Result<Timestamp, Error> {
         let mut chains = PropertyValueChains::new();
         let mut max_timestamp = Timestamp(0);
-        for entry in PropertyValueScan::new(self.fjall_keyspace.iter(), PROPERTY_VALUE_CHAIN_LIMITS)
-        {
+        let records = self.engine.range(self.table, KeyRange::All)?;
+        for entry in PropertyValueScan::new(records, PROPERTY_VALUE_CHAIN_LIMITS) {
             let (property, reconstructed) =
                 entry.map_err(|error| Error::RetrievalFailure(error.to_string()))?;
             max_timestamp = max_timestamp.max(reconstructed.logical_timestamp);
