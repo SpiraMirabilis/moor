@@ -133,6 +133,8 @@ pub enum WakeCondition {
     Checkpoint(u64),
     /// Wake when this process's storage-compaction generation completes.
     StorageCompaction(u64),
+    /// Wake when an asynchronous MySQL operation with this job id completes.
+    Mysql(u64),
 }
 
 #[repr(u8)]
@@ -151,6 +153,7 @@ pub enum WakeConditionType {
     TaskMessage = 8,
     Checkpoint = 9,
     StorageCompaction = 10,
+    Mysql = 11,
 }
 
 impl WakeCondition {
@@ -167,6 +170,7 @@ impl WakeCondition {
             WakeCondition::TaskMessage(_) => WakeConditionType::TaskMessage,
             WakeCondition::Checkpoint(_) => WakeConditionType::Checkpoint,
             WakeCondition::StorageCompaction(_) => WakeConditionType::StorageCompaction,
+            WakeCondition::Mysql(_) => WakeConditionType::Mysql,
         }
     }
 }
@@ -446,6 +450,29 @@ impl SuspensionQ {
         );
     }
 
+    /// Add a task that should wake immediately with an explicit `ResumeAction` (e.g., raising
+    /// an error discovered after commit).
+    pub(crate) fn add_immediate_resume_task(
+        &mut self,
+        resume_action: ResumeAction,
+        task: Box<Task>,
+        session: Arc<dyn Session>,
+        result_sender: Option<Sender<crate::tasks::TaskResult>>,
+        registration: LiveTaskRegistration,
+    ) {
+        let task_id = task.task_id;
+        self.add_task(
+            WakeCondition::Immediate(None),
+            task,
+            session,
+            result_sender,
+            registration,
+        );
+        if let Some(entry) = self.tasks.get_mut(&task_id) {
+            entry.pending_resume = Some(resume_action);
+        }
+    }
+
     /// Register input against the requested player before exposing the suspended task.
     pub(crate) fn add_input_task(
         &mut self,
@@ -561,7 +588,9 @@ impl SuspensionQ {
                 self.register_timer(task_id, generation, *deadline);
                 true
             }
-            WakeCondition::Checkpoint(_) | WakeCondition::StorageCompaction(_) => false,
+            WakeCondition::Checkpoint(_)
+            | WakeCondition::StorageCompaction(_)
+            | WakeCondition::Mysql(_) => false,
         }
     }
 
@@ -591,7 +620,8 @@ impl SuspensionQ {
             | WakeCondition::Immediate(_)
             | WakeCondition::Never
             | WakeCondition::Checkpoint(_)
-            | WakeCondition::StorageCompaction(_) => {}
+            | WakeCondition::StorageCompaction(_)
+            | WakeCondition::Mysql(_) => {}
             WakeCondition::Task(dependency_task_id) => {
                 // Remove from task dependencies
                 if let Some(dependents) = self.task_dependencies.get_mut(dependency_task_id) {

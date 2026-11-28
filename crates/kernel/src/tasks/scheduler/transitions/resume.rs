@@ -386,6 +386,14 @@ impl TaskLifecycle {
         if self.task_q.suspended.has_pending_resume(queued_task_id) {
             return v_err(E_INVARG);
         }
+        if self
+            .task_q
+            .suspended
+            .get(queued_task_id)
+            .is_some_and(|st| matches!(st.wake_condition, WakeCondition::Mysql(_)))
+        {
+            return v_err(E_INVARG);
+        }
         let sr = self.task_q.suspended.remove_task(queued_task_id).unwrap();
 
         if self

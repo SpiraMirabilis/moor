@@ -474,6 +474,14 @@ impl TaskSchedulerClient {
     pub fn force_gc(&self) {
         self.scheduler.handle_force_gc();
     }
+
+    pub fn mysql_enabled(&self) -> bool {
+        self.scheduler.config.runtime.enable_mysql
+    }
+
+    pub fn mysql_manager(&self) -> &Arc<crate::tasks::mysql::MysqlManager> {
+        &self.scheduler.mysql_manager
+    }
 }
 
 pub type ActiveTaskDescriptions = Vec<(TaskId, Obj, TaskStart)>;

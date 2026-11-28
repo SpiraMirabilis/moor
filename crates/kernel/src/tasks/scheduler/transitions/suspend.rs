@@ -17,8 +17,9 @@
 use crate::tasks::{scheduler::lifecycle::TaskLifecycle, task_control::CommittedBoundary};
 use crate::{
     tasks::{
+        mysql::AdmittedMysqlOp,
         registry::{RunningTaskPhase, WakeCondition},
-        scheduler::{Scheduler, SchedulerState},
+        scheduler::{ResumeAction, Scheduler, SchedulerState},
         storage_compaction::compaction_failure_to_var,
         task::Task,
         workers::WorkerRequest,
@@ -197,6 +198,8 @@ impl Scheduler {
         // And insert into the suspended list.
         let mut checkpoint_job = None;
         let mut storage_compaction_job = None;
+        let mut mysql_job = None;
+        let mut immediate_resume_action: Option<ResumeAction> = None;
         let wake_condition = match wake_condition {
             TaskSuspend::Never => WakeCondition::Never,
             TaskSuspend::Timed(t) => WakeCondition::Time(Deadline::from_now(t).instant()),
@@ -294,6 +297,20 @@ impl Scheduler {
                     }
                 }
             }
+            TaskSuspend::Mysql(op) => match self.mysql_manager.admit(*op) {
+                AdmittedMysqlOp::Immediate(outcome) => {
+                    immediate_resume_action = Some(match outcome {
+                        Ok(value) => ResumeAction::Return(value),
+                        Err(error) => ResumeAction::Raise(error),
+                    });
+                    WakeCondition::Immediate(None)
+                }
+                AdmittedMysqlOp::Run(job) => {
+                    let job_id = job.job_id();
+                    mysql_job = Some(job);
+                    WakeCondition::Mysql(job_id)
+                }
+            },
         };
 
         if !matches!(wake_condition, WakeCondition::Immediate(_))
@@ -316,13 +333,24 @@ impl Scheduler {
             .active
             .remove(&task_id)
             .expect("transitioning task disappeared while lifecycle lock was held");
-        lc.task_q.suspended.add_task(
-            wake_condition,
-            task,
-            tc.session,
-            tc.result_sender,
-            tc.registration,
-        );
+        let wake_immediate_now = immediate_resume_action.is_some();
+        if let Some(resume_action) = immediate_resume_action {
+            lc.task_q.suspended.add_immediate_resume_task(
+                resume_action,
+                task,
+                tc.session,
+                tc.result_sender,
+                tc.registration,
+            );
+        } else {
+            lc.task_q.suspended.add_task(
+                wake_condition,
+                task,
+                tc.session,
+                tc.result_sender,
+                tc.registration,
+            );
+        }
 
         drop(lc);
         if let Some(job) = checkpoint_job {
@@ -330,6 +358,12 @@ impl Scheduler {
         }
         if let Some(job) = storage_compaction_job {
             let _ = self.launch_storage_compaction_job(job, task_id);
+        }
+        if let Some(job) = mysql_job {
+            self.launch_mysql_job(job, task_id);
+        }
+        if wake_immediate_now {
+            self.wake_timer_thread();
         }
 
         // Wake the timer thread so it can recompute its sleep duration for the

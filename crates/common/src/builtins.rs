@@ -91,7 +91,7 @@ fn mk_reserved_builtin() -> Builtin {
 // Builtin IDs are embedded in compiled programs and persisted in the database, so reordering
 // breaks existing binaries and forces a full recompile/import.
 const BUILTIN_GROUP_SIZE: usize = 256;
-pub const BUILTIN_ID_SPACE: usize = BUILTIN_GROUP_SIZE * 16;
+pub const BUILTIN_ID_SPACE: usize = BUILTIN_GROUP_SIZE * 17;
 
 fn pad_group(builtins: &mut Vec<Builtin>, start_len: usize, label: &str) {
     let used = builtins.len() - start_len;
@@ -1507,6 +1507,61 @@ fn mk_builtin_table() -> Vec<Builtin> {
     // IMPORTANT: ALWAYS APPEND NEW BUILTINS ABOVE THIS LINE
     pad_group(&mut builtins, start, "algorithms");
 
+    // MySQL/MariaDB client builtins (crates/kernel/src/vm/builtins/bf_mysql.rs).
+    let start = builtins.len();
+    builtins.extend([
+        mk_builtin(
+            "mysql_connect",
+            Q(5),
+            Q(6),
+            vec![
+                Typed(TYPE_STR),
+                Typed(TYPE_INT),
+                Typed(TYPE_STR),
+                Typed(TYPE_STR),
+                Typed(TYPE_STR),
+                Typed(TYPE_OBJ),
+            ],
+            true,
+        ),
+        mk_builtin("mysql_close", Q(1), Q(2), vec![Typed(TYPE_OBJ), Any], true),
+        mk_builtin("mysql_status", Q(1), Q(1), vec![Typed(TYPE_OBJ)], true),
+        mk_builtin(
+            "mysql_query",
+            Q(2),
+            Q(3),
+            vec![Typed(TYPE_OBJ), Typed(TYPE_STR), Any],
+            true,
+        ),
+        mk_builtin(
+            "mysql_execute",
+            Q(2),
+            Q(3),
+            vec![Typed(TYPE_OBJ), Typed(TYPE_STR), Any],
+            true,
+        ),
+        mk_builtin("mysql_connections", Q(0), Q(0), vec![], true),
+        mk_builtin("mysql_next_row", Q(1), Q(1), vec![Typed(TYPE_OBJ)], true),
+        mk_builtin("mysql_ping", Q(1), Q(1), vec![Typed(TYPE_OBJ)], true),
+        mk_builtin("mysql_field_names", Q(1), Q(1), vec![Typed(TYPE_OBJ)], true),
+        mk_builtin(
+            "mysql_set_options",
+            Q(2),
+            Q(2),
+            vec![Typed(TYPE_OBJ), Typed(TYPE_MAP)],
+            true,
+        ),
+        mk_builtin(
+            "mysql_escape_string",
+            Q(1),
+            Q(2),
+            vec![Any, Typed(TYPE_STR)],
+            true,
+        ),
+    ]);
+    // IMPORTANT: ALWAYS APPEND NEW BUILTINS ABOVE THIS LINE
+    pad_group(&mut builtins, start, "mysql");
+
     assert_eq!(builtins.len(), BUILTIN_ID_SPACE);
     builtins
 }
@@ -1736,5 +1791,31 @@ mod tests {
             offset_for_builtin("db_compact"),
             offset_for_builtin("task_perms") + 1
         );
+    }
+
+    #[test]
+    fn mysql_builtins_are_registered_in_group_17() {
+        let names = [
+            "mysql_connect",
+            "mysql_close",
+            "mysql_status",
+            "mysql_query",
+            "mysql_execute",
+            "mysql_connections",
+            "mysql_next_row",
+            "mysql_ping",
+            "mysql_field_names",
+            "mysql_set_options",
+            "mysql_escape_string",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(offset_for_builtin(name), 16 * super::BUILTIN_GROUP_SIZE + i);
+        }
+        let close_id = BUILTINS
+            .find_builtin(Symbol::mk("mysql_close"))
+            .expect("mysql_close should be registered");
+        let close_desc = BUILTINS.description_for(close_id).unwrap();
+        assert!(matches!(close_desc.min_args, ArgCount::Q(1)));
+        assert!(matches!(close_desc.max_args, ArgCount::Q(2)));
     }
 }

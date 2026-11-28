@@ -16,6 +16,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Pure-Rust MySQL/MariaDB client built-in functions ported from ToastStunt (`mysql_connect`,
+  `mysql_query`, `mysql_execute`, `mysql_next_row`, `mysql_field_names`, `mysql_set_options`,
+  `mysql_status`, `mysql_ping`, `mysql_close`, `mysql_connections`, and `mysql_escape_string`),
+  including `"legacy"` mode, `"auto-json"` (`"embedded-types"` and `"common-subset"`), `?` parameter
+  substitution, forced close (`mysql_close(conn, 1)`), and `$server_options` configuration. Off by
+  default; enable with `runtime.enable_mysql: true` or `--enable-mysql` (compiled via the optional
+  `mysql` Cargo feature, enabled by default in `moor` and `moor-daemon`).
 - Each release on GitHub now comes with a tarball of the server programs for x86-64 and arm64 Linux,
   for running mooR without containers and without building it. They are the binaries from the
   container image with the debugging information removed, and need glibc 2.35 or newer. Each has a

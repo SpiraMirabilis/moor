@@ -332,6 +332,87 @@ impl<'a> FrameExecutionContext<'a> {
     }
 }
 
+/// Password wrapper whose `Debug` implementation never prints the secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedPassword(String);
+
+impl RedactedPassword {
+    pub fn new(password: impl Into<String>) -> Self {
+        Self(password.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RedactedPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"<redacted>\"")
+    }
+}
+
+/// Per-connection MySQL result formatting options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MysqlConnectionOptions {
+    pub auto_json: bool,
+    pub json_embedded_types: bool,
+    pub convert_types: bool,
+    pub legacy: bool,
+    /// `false` => `"key-value-pair"` (MAP rows), `true` => `"value-list"` (LIST rows).
+    pub row_type_list: bool,
+}
+
+impl Default for MysqlConnectionOptions {
+    fn default() -> Self {
+        Self {
+            auto_json: false,
+            json_embedded_types: true,
+            convert_types: true,
+            legacy: false,
+            row_type_list: false,
+        }
+    }
+}
+
+/// Pure-data MySQL operation carried across a `TaskSuspend::Mysql` boundary so no network side
+/// effect or connection-table mutation runs before the MOO transaction commits.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MysqlTaskOp {
+    Connect {
+        host: String,
+        port: u16,
+        user: String,
+        password: RedactedPassword,
+        database: String,
+        explicit_id: Option<Obj>,
+        max_connections: usize,
+        connect_timeout_secs: u32,
+        read_timeout_secs: u32,
+        write_timeout_secs: u32,
+        default_options: MysqlConnectionOptions,
+    },
+    Query {
+        conn_id: Obj,
+        sql: String,
+        params: Option<Vec<Var>>,
+        max_result_bytes: usize,
+    },
+    Execute {
+        conn_id: Obj,
+        sql: String,
+        params: Option<Vec<Var>>,
+        json_max_depth: usize,
+        max_string_concat: usize,
+        max_list_value_bytes: usize,
+        max_result_bytes: usize,
+        use_boolean_returns: bool,
+    },
+    Ping {
+        conn_id: Obj,
+    },
+}
+
 /// Flavours of task suspension.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskSuspend {
@@ -353,6 +434,8 @@ pub enum TaskSuspend {
     Checkpoint,
     /// Commit and suspend until selected database relations finish compacting.
     StorageCompaction(Vec<Symbol>),
+    /// Commit and suspend until an asynchronous MySQL operation completes.
+    Mysql(Box<MysqlTaskOp>),
 }
 
 /// The set of parameters for a VM-requested fork.
@@ -2329,4 +2412,33 @@ fn get_property<H: VmHost>(
 
     // Invalid target for property access
     Err(E_INVIND.with_msg(|| format!("Invalid value for property access: {}", to_literal(obj))))
+}
+
+#[cfg(test)]
+mod mysql_task_op_tests {
+    use super::*;
+    use moor_var::SYSTEM_OBJECT;
+
+    #[test]
+    fn connect_debug_redacts_password() {
+        let secret = "super-secret-db-pass-123";
+        let op = MysqlTaskOp::Connect {
+            host: "127.0.0.1".to_string(),
+            port: 3306,
+            user: "alice".to_string(),
+            password: RedactedPassword::new(secret),
+            database: "world".to_string(),
+            explicit_id: Some(SYSTEM_OBJECT),
+            max_connections: 10,
+            connect_timeout_secs: 10,
+            read_timeout_secs: 0,
+            write_timeout_secs: 0,
+            default_options: MysqlConnectionOptions::default(),
+        };
+        let rendered = format!("{op:?}");
+        assert!(!rendered.contains(secret));
+        assert!(rendered.contains("<redacted>"));
+        let suspend = TaskSuspend::Mysql(Box::new(op));
+        assert!(!format!("{suspend:?}").contains(secret));
+    }
 }

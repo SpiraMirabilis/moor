@@ -131,6 +131,7 @@ impl SuspensionQ {
                 WakeCondition::Retry(_)
                     | WakeCondition::Checkpoint(_)
                     | WakeCondition::StorageCompaction(_)
+                    | WakeCondition::Mysql(_)
             ) {
                 continue;
             }

@@ -427,6 +427,7 @@ impl Scheduler {
         }
 
         let active_maintenance = self.maintenance_coordinator.close();
+        self.mysql_manager.close_all();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {

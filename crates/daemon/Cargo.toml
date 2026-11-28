@@ -11,6 +11,10 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Split-process daemon binary for the MooR virtual machine."
 
+[features]
+default = ["mysql"]
+mysql = ["moor-kernel/mysql"]
+
 [package.metadata.deb]
 maintainer = "Ryan Daum, operating as Timbran Consulting <ryan.daum@gmail.com>"
 depends = "$auto, systemd, openssl"

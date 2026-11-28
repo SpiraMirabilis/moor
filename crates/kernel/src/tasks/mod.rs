@@ -71,6 +71,7 @@ pub(crate) mod checkpoint;
 pub mod convert_task;
 pub(crate) mod gc_thread;
 pub(crate) mod maintenance;
+pub mod mysql;
 pub(crate) mod registry;
 pub mod schedule_q;
 pub(crate) mod scheduler_client;

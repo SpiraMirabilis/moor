@@ -68,6 +68,30 @@ mod tests {
     }
 
     #[test]
+    fn test_mysql_builtins_have_docs() {
+        for name in [
+            "mysql_connect",
+            "mysql_close",
+            "mysql_status",
+            "mysql_query",
+            "mysql_execute",
+            "mysql_connections",
+            "mysql_next_row",
+            "mysql_ping",
+            "mysql_field_names",
+            "mysql_set_options",
+            "mysql_escape_string",
+        ] {
+            let docs = BUILTIN_DOCS.get(name);
+            assert!(docs.is_some(), "{name} builtin should have documentation");
+            assert!(
+                docs.unwrap()[0].contains(name),
+                "{name}: first doc line should carry the signature"
+            );
+        }
+    }
+
+    #[test]
     fn test_nonexistent_builtin() {
         let docs = BUILTIN_DOCS.get("this_builtin_does_not_exist");
         assert!(docs.is_none(), "Non-existent builtin should return None");

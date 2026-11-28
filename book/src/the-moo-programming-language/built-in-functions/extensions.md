@@ -79,3 +79,37 @@ mooR:
 - `responds_to` - Checks if an object has a specific verb
 - `pcre_match` - Enhanced pattern matching using PCRE regular expressions
 - `pcre_replace` - Text replacement using PCRE regular expressions
+
+**MySQL / MariaDB Client (borrowed from ToastStunt):**
+
+Enable at runtime with `runtime.enable_mysql: true` (or `--enable-mysql` on `moor` / `moor-daemon`);
+disabled by default so `mysql_connect()` raises `E_PERM`. All functions except
+`mysql_escape_string()` are wizard-only. `mysql_connect()`, `mysql_query()`, `mysql_execute()`, and
+`mysql_ping()` commit the current MOO transaction before talking to the server (like `suspend()`),
+so a verb is not atomic across those calls. Auto-allocated handle IDs count down from `#-2` in a
+separate namespace from player connection objects (which start at `#-4`).
+
+- `mysql_connect(host, port, user, password, database [, id])` - Opens a connection and returns its
+  handle object or an error string
+- `mysql_query(conn, query [, params])` - Runs one or more SQL statements, buffering all result sets
+  for `mysql_next_row()`
+- `mysql_next_row(conn)` - Returns the next buffered row (map or list), advances to the next
+  statement's outcome, or returns `0`
+- `mysql_execute(conn, query [, params])` - Runs one or more SQL statements and returns all rows of
+  the last result set, affected row count, or error string without disturbing a `mysql_query()`
+  cursor
+- `mysql_field_names(conn)` - Returns the current result set's column names, or `E_NONE`
+- `mysql_set_options(conn, options)` - Configures per-connection options (`row-type`,
+  `convert-types`, `auto-json`, `json-mode`, `legacy`)
+- `mysql_status(conn)` - Returns connection options, timestamps, `server_version`, `busy`, and
+  `last_insert_id`
+- `mysql_ping(conn)` - Checks whether the connection is alive (`1`, `2` if busy/reading, or `0`)
+- `mysql_close(conn [, force])` - Closes a connection (`E_PERM` if busy unless `force` is truthy)
+- `mysql_connections()` - Lists open connection handle IDs
+- `mysql_escape_string([conn,] text)` - Escapes a string for SQL use (callable by any programmer)
+
+`$server_options` properties: `max_mysql_connections` (default `10`), `mysql_connect_timeout`
+(default `10`s), `mysql_read_timeout` / `mysql_write_timeout` (default `0`s),
+`default_mysql_options` (map applied to new connections, e.g. `["legacy" -> "yes"]`),
+`max_mysql_result_bytes` (default `max_list_value_bytes` ≈ 64 MiB; `0` for unlimited), and
+`json_max_parse_depth` (default `1000`).
