@@ -482,6 +482,14 @@ impl TaskSchedulerClient {
     pub fn mysql_manager(&self) -> &Arc<crate::tasks::mysql::MysqlManager> {
         &self.scheduler.mysql_manager
     }
+
+    pub fn sqlite_enabled(&self) -> bool {
+        self.scheduler.config.runtime.enable_sqlite
+    }
+
+    pub fn sqlite_manager(&self) -> &Arc<crate::tasks::sqlite::SqliteManager> {
+        &self.scheduler.sqlite_manager
+    }
 }
 
 pub type ActiveTaskDescriptions = Vec<(TaskId, Obj, TaskStart)>;

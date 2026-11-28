@@ -34,8 +34,8 @@ pub use config::FeaturesConfig;
 pub use environment::Environment;
 pub use moo_execute::{
     CommandVerbExecutionRequest, ExecutionResult, Fork, FrameExecutionContext,
-    MysqlConnectionOptions, MysqlTaskOp, RedactedPassword, TaskInputRequest, TaskSuspend,
-    VerbExecutionRequest, moo_frame_execute,
+    MysqlConnectionOptions, MysqlTaskOp, RedactedPassword, SqliteOpenMode, SqliteTaskOp,
+    TaskInputRequest, TaskSuspend, VerbExecutionRequest, moo_frame_execute,
 };
 pub use moo_frame::{
     CachedProgramPtr, CatchType, ForRangeScope, ForSequenceScope, FrameProgram, MooStackFrame,

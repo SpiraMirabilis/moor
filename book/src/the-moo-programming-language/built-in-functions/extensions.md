@@ -113,3 +113,47 @@ separate namespace from player connection objects (which start at `#-4`).
 `default_mysql_options` (map applied to new connections, e.g. `["legacy" -> "yes"]`),
 `max_mysql_result_bytes` (default `max_list_value_bytes` ≈ 64 MiB; `0` for unlimited), and
 `json_max_parse_depth` (default `1000`).
+
+**SQLite Client (borrowed from ToastStunt):**
+
+Enable at runtime with `runtime.enable_sqlite: true` (or `--enable-sqlite` on `moor` /
+`moor-daemon`); disabled by default so `sqlite_open()` and `sqlite_delete()` raise `E_PERM`.
+Database files live inside `runtime.sqlite_dir` (`--sqlite-dir`, default `<data_dir>/sqlite`);
+`":memory:"` and `""` open in-memory / temporary databases. All 15 functions are wizard-only. All
+state-mutating and I/O functions (`sqlite_open`, `sqlite_close`, `sqlite_query`, `sqlite_execute`,
+`sqlite_prepare`, `sqlite_next_row`, `sqlite_finalize`, `sqlite_delete`, `sqlite_limit`, and
+`sqlite_interrupt`) commit the current MOO transaction before running, so a verb is not atomic
+across those calls and optimistic-concurrency retries never double-execute them. `ATTACH`, `DETACH`,
+and `VACUUM INTO` are denied by the SQLite authorizer (plain `VACUUM` is allowed), server-owned
+database files and their `-wal`/`-shm`/`-journal` sidecars are refused with `E_PERM`, and `REGEXP`
+is registered on each connection using Oniguruma Perl syntax.
+
+- `sqlite_open(path [, options [, mode]])` - Opens a database and returns an integer handle;
+  `options` is a bitmask of `SQLITE_PARSE_TYPES` (`2`), `SQLITE_PARSE_OBJECTS` (`4`), and
+  `SQLITE_SANITIZE_STRINGS` (`8`) (default `6`); `mode` is `"rwc"` (default), `"rw"`, or `"ro"`
+- `sqlite_close(handle)` - Closes a handle (`E_PERM` while operations or cursors hold locks)
+- `sqlite_handles()` - Lists open handle integers
+- `sqlite_info(handle)` / `sqlite_status(handle)` - Returns a map of `path`, `mode`, option flags,
+  `locks`, `cursors`, `changes`, `total_changes`, and `last_insert_rowid`
+- `sqlite_query(handle, sql [, headers])` - Runs one or more SQL statements through SQLite's text
+  interface (returning `{column, value}` pairs when `headers` is truthy), an error string, or
+  `E_INVARG` for an invalid handle
+- `sqlite_execute(handle, sql, params)` - Executes one SQL statement with positional (`list`) or
+  named (`map`, `:name`/`@name`/`$name` or unprefixed) parameters and returns rows by SQLite type
+- `sqlite_prepare(handle, sql [, params])` - Prepares one statement as a row-by-row cursor
+- `sqlite_next_row(cursor)` - Returns the next row list, `0` after the last row, or an error string
+  (finalizing the cursor after the last row or on error)
+- `sqlite_column_names(cursor)` - Returns the result column names of a prepared cursor
+- `sqlite_finalize(cursor)` - Finalizes a cursor early
+- `sqlite_delete(path)` - Deletes a closed database file and its `-wal`, `-shm`, and `-journal`
+  sidecars
+- `sqlite_last_insert_row_id(handle)` - Returns the rowid of the last `INSERT` on `handle`
+- `sqlite_limit(handle, category, value)` - Queries (`value < 0`) or sets a SQLite run-time limit
+  (`LIMIT_LENGTH`..`LIMIT_WORKER_THREADS` or `0..11`) and returns the previous value
+- `sqlite_interrupt(handle)` - Interrupts a running statement on `handle` (killing a waiting task
+  also interrupts its running statement via SQLite's progress handler)
+
+Non-UTF-8 column bytes return `TYPE_BINARY` losslessly across all read paths, and non-finite `REAL`
+values (`±Inf`) return as strings (`"Inf"`, `"-Inf"`). `$server_options` properties:
+`sqlite_max_handles` (default `20`), `sqlite_max_cursors` (default `64`), `max_list_value_bytes`,
+and `max_string_concat`.

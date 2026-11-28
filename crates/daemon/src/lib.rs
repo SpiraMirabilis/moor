@@ -576,6 +576,25 @@ pub fn run(runtime_config: DaemonRuntimeConfig, runtime: DaemonRuntime) -> Resul
         metrics_file,
     } = runtime_config;
     config.validate().map_err(|e| eyre!(e))?;
+    let mut config_owned = (*config).clone();
+    config_owned.runtime.sqlite_dir = Some(match config_owned.runtime.sqlite_dir.take() {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => paths.data_dir.join(p),
+        None => paths.data_dir.join("sqlite"),
+    });
+    config_owned.runtime.protected_storage_paths.extend([
+        paths.db_path.clone(),
+        paths.tasks_db_path.clone(),
+        paths.events_db_path.clone(),
+        paths.data_dir.join(".moor-daemon.lock"),
+    ]);
+    if let Some(conn_path) = &paths.connections_db_path {
+        config_owned
+            .runtime
+            .protected_storage_paths
+            .push(conn_path.clone());
+    }
+    let config = Arc::new(config_owned);
     let DaemonKeys {
         private_key,
         public_key,

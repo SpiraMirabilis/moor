@@ -402,6 +402,17 @@ pub struct RuntimeArgs {
         help = "Enable outbound MySQL/MariaDB client builtins (default: false)"
     )]
     pub enable_mysql: Option<bool>,
+
+    #[arg(long, help = "Enable SQLite client builtins (default: false)")]
+    pub enable_sqlite: Option<bool>,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Directory for SQLite client databases (relative to data-dir if not absolute; default: <data-dir>/sqlite)",
+        value_hint = ValueHint::DirPath
+    )]
+    pub sqlite_dir: Option<PathBuf>,
 }
 
 impl RuntimeArgs {
@@ -445,6 +456,12 @@ impl RuntimeArgs {
         }
         if let Some(enable_mysql) = self.enable_mysql {
             config.enable_mysql = enable_mysql;
+        }
+        if let Some(enable_sqlite) = self.enable_sqlite {
+            config.enable_sqlite = enable_sqlite;
+        }
+        if let Some(sqlite_dir) = &self.sqlite_dir {
+            config.sqlite_dir = Some(sqlite_dir.clone());
         }
         Ok(())
     }

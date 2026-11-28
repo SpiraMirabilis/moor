@@ -197,6 +197,12 @@ pub trait Database: Send + Sync + WorldStateSource {
     fn storage_maintenance_stats(&self) -> Option<StorageMaintenanceStats> {
         None
     }
+
+    /// Return on-disk path(s) owned by this database (files or directories) that client-facing
+    /// storage builtins such as `sqlite_open` / `sqlite_delete` must never touch.
+    fn storage_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 #[derive(Clone)]
@@ -294,5 +300,9 @@ impl Database for TxDB {
 
     fn storage_maintenance_stats(&self) -> Option<StorageMaintenanceStats> {
         Some(self.storage.storage_maintenance_stats())
+    }
+
+    fn storage_paths(&self) -> Vec<PathBuf> {
+        self.storage.storage_paths()
     }
 }

@@ -85,6 +85,18 @@ pub struct RuntimeConfig {
     /// Off by default; when disabled, `mysql_connect()` raises `E_PERM`.
     #[serde(default)]
     pub enable_mysql: bool,
+    /// Enable SQLite client builtins (`sqlite_open`, `sqlite_delete`, etc.).
+    /// Off by default; when disabled, `sqlite_open()` and `sqlite_delete()` raise `E_PERM`.
+    #[serde(default)]
+    pub enable_sqlite: bool,
+    /// Sandbox directory for SQLite client database files.
+    /// Defaults to `<data_dir>/sqlite` in `moor` and `moor-daemon` when omitted.
+    #[serde(default)]
+    pub sqlite_dir: Option<PathBuf>,
+    /// Server-owned storage paths (world DB, tasks DB, events DB, connections DB, lock file)
+    /// populated by the daemon at startup so SQLite builtins refuse them with `E_PERM`.
+    #[serde(skip)]
+    pub protected_storage_paths: Vec<PathBuf>,
 }
 
 /// Deadline used for captured verb calls when the configuration does not set one.

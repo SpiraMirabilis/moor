@@ -20,6 +20,7 @@ use crate::{
         mysql::AdmittedMysqlOp,
         registry::{RunningTaskPhase, WakeCondition},
         scheduler::{ResumeAction, Scheduler, SchedulerState},
+        sqlite::AdmittedSqliteOp,
         storage_compaction::compaction_failure_to_var,
         task::Task,
         workers::WorkerRequest,
@@ -199,6 +200,7 @@ impl Scheduler {
         let mut checkpoint_job = None;
         let mut storage_compaction_job = None;
         let mut mysql_job = None;
+        let mut sqlite_job = None;
         let mut immediate_resume_action: Option<ResumeAction> = None;
         let wake_condition = match wake_condition {
             TaskSuspend::Never => WakeCondition::Never,
@@ -311,6 +313,21 @@ impl Scheduler {
                     WakeCondition::Mysql(job_id)
                 }
             },
+            TaskSuspend::Sqlite(op) => match self.sqlite_manager.admit(*op) {
+                AdmittedSqliteOp::Immediate(outcome) => {
+                    immediate_resume_action = Some(match outcome {
+                        Ok(value) => ResumeAction::Return(value),
+                        Err(error) => ResumeAction::Raise(error),
+                    });
+                    WakeCondition::Immediate(None)
+                }
+                AdmittedSqliteOp::Run(job) => {
+                    let job_id = job.job_id();
+                    let cancelled = job.cancelled_flag();
+                    sqlite_job = Some(job);
+                    WakeCondition::Sqlite { job_id, cancelled }
+                }
+            },
         };
 
         if !matches!(wake_condition, WakeCondition::Immediate(_))
@@ -361,6 +378,9 @@ impl Scheduler {
         }
         if let Some(job) = mysql_job {
             self.launch_mysql_job(job, task_id);
+        }
+        if let Some(job) = sqlite_job {
+            self.launch_sqlite_job(job, task_id);
         }
         if wake_immediate_now {
             self.wake_timer_thread();

@@ -413,6 +413,68 @@ pub enum MysqlTaskOp {
     },
 }
 
+/// Open mode for `sqlite_open(path [, options [, mode]])`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqliteOpenMode {
+    ReadWriteCreate,
+    ReadWrite,
+    ReadOnly,
+}
+
+/// Pure-data SQLite operation carried across a `TaskSuspend::Sqlite` boundary so no filesystem,
+/// SQLite, or handle/cursor-table mutation runs before the MOO transaction commits.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqliteTaskOp {
+    Open {
+        path: String,
+        options: u8,
+        mode: SqliteOpenMode,
+        max_handles: usize,
+    },
+    Close {
+        handle: i64,
+    },
+    Query {
+        handle: i64,
+        sql: String,
+        include_headers: bool,
+        max_string_concat: usize,
+        max_list_value_bytes: usize,
+    },
+    Execute {
+        handle: i64,
+        sql: String,
+        params: Var,
+        max_string_concat: usize,
+        max_list_value_bytes: usize,
+    },
+    Prepare {
+        handle: i64,
+        sql: String,
+        params: Option<Var>,
+        max_cursors: usize,
+    },
+    NextRow {
+        cursor: i64,
+        max_string_concat: usize,
+        max_list_value_bytes: usize,
+    },
+    Finalize {
+        cursor: i64,
+    },
+    Delete {
+        path: String,
+    },
+    Limit {
+        handle: i64,
+        category: i32,
+        new_value: i32,
+    },
+    Interrupt {
+        handle: i64,
+    },
+}
+
 /// Flavours of task suspension.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskSuspend {
@@ -436,6 +498,8 @@ pub enum TaskSuspend {
     StorageCompaction(Vec<Symbol>),
     /// Commit and suspend until an asynchronous MySQL operation completes.
     Mysql(Box<MysqlTaskOp>),
+    /// Commit and suspend until a SQLite operation completes.
+    Sqlite(Box<SqliteTaskOp>),
 }
 
 /// The set of parameters for a VM-requested fork.

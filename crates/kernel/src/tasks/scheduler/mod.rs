@@ -49,6 +49,7 @@ use crate::{
         mysql::MysqlManager,
         registry::{LiveTaskRegistry, SuspensionQ, TaskQ},
         schedule_q::ScheduleQ,
+        sqlite::SqliteManager,
         tasks_db::TasksDb,
         workers::{WorkerRequest, WorkerResponse},
     },
@@ -107,6 +108,9 @@ pub struct Scheduler {
 
     /// Owns open MySQL/MariaDB client connections and their worker threads.
     pub(crate) mysql_manager: Arc<MysqlManager>,
+
+    /// Owns open SQLite client handles, cursors, and their worker threads.
+    pub(crate) sqlite_manager: Arc<SqliteManager>,
 
     /// Current GC mark/callback thread, retained for shutdown and cycle-to-cycle joining.
     pub(crate) gc_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
@@ -190,6 +194,13 @@ impl Scheduler {
             bg_session_factory: None,
         };
 
+        let mut protected_sqlite_paths = database.storage_paths();
+        protected_sqlite_paths.extend(config.runtime.protected_storage_paths.iter().cloned());
+        let sqlite_manager = Arc::new(SqliteManager::new(
+            config.runtime.sqlite_dir.clone(),
+            protected_sqlite_paths,
+        ));
+
         let s = Self {
             lifecycle: Arc::new(Mutex::new(lifecycle)),
             live_tasks,
@@ -200,6 +211,7 @@ impl Scheduler {
             system_control,
             maintenance_coordinator: MaintenanceCoordinator::new(),
             mysql_manager: Arc::new(MysqlManager::new()),
+            sqlite_manager,
             gc_thread: Arc::new(Mutex::new(None)),
             worker_request_send,
             worker_response_recv: Arc::new(Mutex::new(worker_request_recv)),

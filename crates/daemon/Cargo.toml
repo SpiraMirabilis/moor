@@ -12,8 +12,9 @@ rust-version.workspace = true
 description = "Split-process daemon binary for the MooR virtual machine."
 
 [features]
-default = ["mysql"]
+default = ["mysql", "sqlite"]
 mysql = ["moor-kernel/mysql"]
+sqlite = ["moor-kernel/sqlite"]
 
 [package.metadata.deb]
 maintainer = "Ryan Daum, operating as Timbran Consulting <ryan.daum@gmail.com>"

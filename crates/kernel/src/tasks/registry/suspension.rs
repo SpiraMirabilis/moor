@@ -37,7 +37,10 @@ use moor_var::{Obj, Var};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     hash::BuildHasherDefault,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 use tracing::{error, warn};
@@ -135,6 +138,12 @@ pub enum WakeCondition {
     StorageCompaction(u64),
     /// Wake when an asynchronous MySQL operation with this job id completes.
     Mysql(u64),
+    /// Wake when a SQLite operation with this job id completes.
+    /// `cancelled` is flipped on terminal task removal so SQLite's `progress_handler` aborts promptly.
+    Sqlite {
+        job_id: u64,
+        cancelled: Arc<AtomicBool>,
+    },
 }
 
 #[repr(u8)]
@@ -154,6 +163,7 @@ pub enum WakeConditionType {
     Checkpoint = 9,
     StorageCompaction = 10,
     Mysql = 11,
+    Sqlite = 12,
 }
 
 impl WakeCondition {
@@ -171,6 +181,7 @@ impl WakeCondition {
             WakeCondition::Checkpoint(_) => WakeConditionType::Checkpoint,
             WakeCondition::StorageCompaction(_) => WakeConditionType::StorageCompaction,
             WakeCondition::Mysql(_) => WakeConditionType::Mysql,
+            WakeCondition::Sqlite { .. } => WakeConditionType::Sqlite,
         }
     }
 }
@@ -590,7 +601,8 @@ impl SuspensionQ {
             }
             WakeCondition::Checkpoint(_)
             | WakeCondition::StorageCompaction(_)
-            | WakeCondition::Mysql(_) => false,
+            | WakeCondition::Mysql(_)
+            | WakeCondition::Sqlite { .. } => false,
         }
     }
 
@@ -621,7 +633,8 @@ impl SuspensionQ {
             | WakeCondition::Never
             | WakeCondition::Checkpoint(_)
             | WakeCondition::StorageCompaction(_)
-            | WakeCondition::Mysql(_) => {}
+            | WakeCondition::Mysql(_)
+            | WakeCondition::Sqlite { .. } => {}
             WakeCondition::Task(dependency_task_id) => {
                 // Remove from task dependencies
                 if let Some(dependents) = self.task_dependencies.get_mut(dependency_task_id) {
@@ -664,6 +677,9 @@ impl SuspensionQ {
             registration,
             pending_resume: _,
         } = self.remove_task(task_id)?;
+        if let WakeCondition::Sqlite { cancelled, .. } = &record.wake_condition {
+            cancelled.store(true, Ordering::Release);
+        }
         drop(registration);
         self.enqueue_dependents_for(task_id);
         Some(record)

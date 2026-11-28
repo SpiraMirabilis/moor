@@ -38,6 +38,7 @@ use crate::{
             bf_objects::register_bf_objects,
             bf_properties::register_bf_properties,
             bf_server::{bf_noop, register_bf_server},
+            bf_sqlite::register_bf_sqlite,
             bf_strings::register_bf_strings,
             bf_values::register_bf_values,
             bf_verbs::register_bf_verbs,
@@ -66,6 +67,7 @@ mod bf_obj_load;
 mod bf_objects;
 mod bf_properties;
 pub mod bf_server;
+mod bf_sqlite;
 mod bf_strings;
 mod bf_values;
 mod bf_verbs;
@@ -270,6 +272,7 @@ impl BuiltinRegistry {
         register_bf_cryptography(&mut builtins);
         register_bf_algorithms(&mut builtins);
         register_bf_mysql(&mut builtins);
+        register_bf_sqlite(&mut builtins);
 
         BuiltinRegistry {
             builtins: Arc::from(builtins),

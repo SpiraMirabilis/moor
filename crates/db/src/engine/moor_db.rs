@@ -291,6 +291,8 @@ pub struct MoorDB {
     /// Keeps temp directory alive for the lifetime of the database when using
     /// an ephemeral path. Dropped after fjall shuts down in `Drop`.
     _tmpdir: Option<TempDir>,
+    /// Persistent on-disk storage path when opened with an explicit path (`None` for ephemeral).
+    storage_path: Option<std::path::PathBuf>,
 }
 
 impl TransactionContext for MoorDB {
@@ -395,6 +397,7 @@ impl MoorDB {
         path: Option<&Path>,
         config: DatabaseConfig,
     ) -> Result<(Arc<Self>, bool), DatabaseOpenError> {
+        let persistent_path = path.map(Path::to_path_buf);
         let tmpdir = if path.is_none() {
             Some(TempDir::new().map_err(|source| DatabaseOpenError::TempDir { source })?)
         } else {
@@ -485,6 +488,7 @@ impl MoorDB {
             batch_writer,
             keyspace,
             _tmpdir: tmpdir,
+            storage_path: persistent_path,
         });
 
         Ok((s, fresh))
@@ -493,6 +497,11 @@ impl MoorDB {
     /// Return current on-disk database usage in bytes.
     pub fn usage_bytes(&self) -> usize {
         self.keyspace.disk_space().unwrap_or_default() as usize
+    }
+
+    /// Return persistent on-disk path(s) owned by this database.
+    pub fn storage_paths(&self) -> Vec<std::path::PathBuf> {
+        self.storage_path.iter().cloned().collect()
     }
 
     /// Return a point-in-time view of Fjall's background maintenance state.
