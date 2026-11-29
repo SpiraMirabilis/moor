@@ -32,7 +32,9 @@ pub mod features {
     pub const LAMBDA: &str = "lambda";
     pub const UUOBJID: &str = "uuobjid";
     pub const ANON: &str = "anon";
+    pub const ANONYMOUS_FLAG: &str = "anonymous_flag";
     pub const CUSTOM_ERRORS: &str = "custom_errors";
+    pub const ERROR_PAYLOADS: &str = "error_payloads";
     pub const NATIVE_VERBS: &str = "native_verbs";
     pub const CLOBBER: &str = "clobber";
     pub const NAMED_PREPOSITION: &str = "named_preposition";
@@ -77,7 +79,9 @@ pub struct JsonlHeader {
 pub enum JsonlObjRef {
     Obj(i32),
     UuObj(String),
-    Anon(u64),
+    /// Anonymous object reference: `Some(id)` for a live dump-local anonymous object (`{"anon": N}`),
+    /// or `None` for an invalid/recycled anonymous object (`{"anon": null}`).
+    Anon(Option<u64>),
 }
 
 impl fmt::Display for JsonlObjRef {
@@ -85,7 +89,8 @@ impl fmt::Display for JsonlObjRef {
         match self {
             JsonlObjRef::Obj(id) => write!(f, "#{id}"),
             JsonlObjRef::UuObj(u) => write!(f, "#{u}"),
-            JsonlObjRef::Anon(n) => write!(f, "anon:{n}"),
+            JsonlObjRef::Anon(Some(n)) => write!(f, "anon:{n}"),
+            JsonlObjRef::Anon(None) => write!(f, "anon:null"),
         }
     }
 }
@@ -173,7 +178,7 @@ impl<'de> Deserialize<'de> for JsonlObjRef {
                         JsonlObjRef::UuObj(s)
                     }
                     "anon" => {
-                        let n: u64 = map.next_value()?;
+                        let n: Option<u64> = map.next_value()?;
                         JsonlObjRef::Anon(n)
                     }
                     other => {
@@ -594,7 +599,7 @@ impl<'de> Deserialize<'de> for JsonlValue {
                         JsonlValue::Obj(JsonlObjRef::UuObj(s))
                     }
                     "anon" => {
-                        let n: u64 = map.next_value()?;
+                        let n: Option<u64> = map.next_value()?;
                         JsonlValue::Obj(JsonlObjRef::Anon(n))
                     }
                     "float" => {

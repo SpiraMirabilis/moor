@@ -82,15 +82,21 @@ impl ExportContext {
         }
     }
 
-    fn obj_to_ref(&mut self, obj: Obj) -> JsonlObjRef {
+    fn register_live_anon(&mut self, obj: Obj) {
         if obj.is_anonymous() {
             self.features.insert(features::ANON);
-            let id = *self.anon_ids.entry(obj).or_insert_with(|| {
+            self.anon_ids.entry(obj).or_insert_with(|| {
                 let id = self.next_anon_id;
                 self.next_anon_id += 1;
                 id
             });
-            JsonlObjRef::Anon(id)
+        }
+    }
+
+    fn obj_to_ref(&mut self, obj: Obj) -> JsonlObjRef {
+        if obj.is_anonymous() {
+            self.features.insert(features::ANON);
+            JsonlObjRef::Anon(self.anon_ids.get(&obj).copied())
         } else if let Some(uu) = obj.uuobjid() {
             self.features.insert(features::UUOBJID);
             JsonlObjRef::UuObj(uu.to_uuid_string())
@@ -148,6 +154,9 @@ impl ExportContext {
                     Some(v) => Some(Box::new(self.var_to_value(v)?)),
                     None => None,
                 };
+                if msg.is_some() || value.is_some() {
+                    self.features.insert(features::ERROR_PAYLOADS);
+                }
                 Ok(JsonlValue::Err(JsonlErrorValue { name, msg, value }))
             }
             Variant::Binary(bin) => {
@@ -506,9 +515,7 @@ pub fn export_snapshot_to_writer<W: Write>(
     let mut ctx = ExportContext::new(options.include_uuids);
     // Pre-assign deterministic dump-local anonymous IDs in sorted object order.
     for obj in &raw_objects {
-        if obj.oid.is_anonymous() {
-            ctx.obj_to_ref(obj.oid);
-        }
+        ctx.register_live_anon(obj.oid);
     }
 
     let mut players = Vec::new();

@@ -10,7 +10,7 @@
     { "$ref": "#/$defs/endRecord" }
   ],
   "$defs": {
-    "objRef": {
+    "liveObjRef": {
       "oneOf": [
         {
           "type": "object",
@@ -34,6 +34,34 @@
           "additionalProperties": false,
           "properties": {
             "anon": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "objRef": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["obj"],
+          "additionalProperties": false,
+          "properties": {
+            "obj": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["uuobj"],
+          "additionalProperties": false,
+          "properties": {
+            "uuobj": { "type": "string", "pattern": "^[0-3][0-9A-Fa-f]{5}-[0-9A-Fa-f]{10}$" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["anon"],
+          "additionalProperties": false,
+          "properties": {
+            "anon": { "type": ["integer", "null"], "minimum": 0 }
           }
         }
       ]
@@ -250,7 +278,7 @@
       "required": ["t", "id", "name", "flags", "owner", "location", "parents", "verbs", "properties", "overrides"],
       "properties": {
         "t": { "const": "object" },
-        "id": { "$ref": "#/$defs/objRef" },
+        "id": { "$ref": "#/$defs/liveObjRef" },
         "name": { "type": "string" },
         "flags": {
           "type": "array",
