@@ -289,6 +289,16 @@ where
     fn stop(&self) -> Result<(), Error> {
         Ok(())
     }
+
+    fn max_timestamp(&self) -> Result<Timestamp, Error> {
+        let mut max_timestamp = Timestamp(0);
+        for entry in self.engine.range(self.table, KeyRange::All)? {
+            let (_key, value) = entry?;
+            let (timestamp, _) = split_kv_value(value)?;
+            max_timestamp = max_timestamp.max(timestamp);
+        }
+        Ok(max_timestamp)
+    }
 }
 
 // ============================================================================

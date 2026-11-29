@@ -2187,7 +2187,7 @@ impl ByteSized for Var {
                         .sum::<usize>()
             }
             Variant::Binary(b) => b.as_byte_view().len(),
-            Variant::Lambda(l) => size_of_val(l),
+            Variant::Lambda(l) => l.size_bytes(),
             _ => size_of::<Var>(),
         }
     }

@@ -16,6 +16,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Optional lazy loading and bounded eviction for `object_propvalues` and `object_verbs` across all
+  storage engines (`fjall`, `sqlite`, `redb`). Defaults remain eager and unbounded; configure via
+  `--db-cache-mb`, `--db-cache-seconds`, or `--db-lazy-load` (in `moor` and `moor-daemon`), YAML
+  `database.db_cache_mb` / `database.db_cache_seconds` / `database.lazy_load`, or runtime
+  `$server_options.db_cache_mb` and `$server_options.db_cache_seconds` (`load_server_options()`).
+  Includes MVCC-safe background eviction and tombstone GC, streaming anonymous-object GC scans, and
+  thrash warnings.
 - Optional `redb` storage engine (`engine-redb`, enabled by default alongside `engine-fjall` and
   `engine-sqlite`) for the main world database, selectable via `--db-engine redb` (in `moor`,
   `moor-daemon`, and `moorc`) or `database.engine: redb` with `database.redb` tuning

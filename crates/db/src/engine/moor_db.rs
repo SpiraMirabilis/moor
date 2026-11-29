@@ -42,7 +42,7 @@ use moor_common::{
     model::{CommitResult, ObjFlag, PropDefs, PropPerms, VerbDefs, WorldStateError},
     util::BitEnum,
 };
-use moor_var::{NOTHING, Obj, Symbol, Var, program::ProgramType};
+use moor_var::{ByteSized, NOTHING, Obj, Symbol, Var, program::ProgramType};
 use std::{
     path::Path,
     sync::{
@@ -55,11 +55,29 @@ use tempfile::TempDir;
 use tracing::{error, info};
 use uuid::Uuid;
 
+mod active_tx;
+mod evictor;
 mod property_policy;
+mod recency;
 mod snapshot_planes;
 
-use snapshot_planes::SnapshotPlanes;
-pub(crate) use snapshot_planes::TxSeed;
+pub(crate) use active_tx::{ActiveTxGuard, ActiveTxRegistry};
+pub use evictor::PagingStats;
+use evictor::{Evictor, PagingCounters, TestEvictMode};
+pub(crate) use recency::RecencyTable;
+pub(crate) use snapshot_planes::{
+    PagedFaultIns, SnapshotPlanes, TxSeed, fold_fault_ins_into_index,
+};
+
+/// Approximate heap footprint of an `object_propvalues` entry in bytes.
+pub(crate) fn propvalue_approx_bytes(_key: &PropertyKey, value: &Var) -> usize {
+    std::mem::size_of::<PropertyKey>() + value.size_bytes()
+}
+
+/// Approximate heap footprint of an `object_verbs` entry in bytes.
+pub(crate) fn verb_program_approx_bytes(_key: &VerbKey, value: &ProgramType) -> usize {
+    std::mem::size_of::<VerbKey>() + value.size_bytes()
+}
 
 define_relations! {
     object_location == Obj, Obj,
@@ -225,6 +243,9 @@ impl Caches {
 }
 
 const SEQUENCE_COUNT: usize = 15;
+/// Reserved key in the `sequences` table persisting the committed-timestamp high-water mark so
+/// lazy startup can initialize `monotonic` without scanning paged relations.
+pub(crate) const COMMITTED_TS_KEY: &[u8] = b"committed_ts";
 
 pub(crate) struct SequenceState {
     values: [CachePadded<AtomicI64>; SEQUENCE_COUNT],
@@ -282,8 +303,12 @@ impl SequenceState {
 pub struct MoorDB {
     monotonic: CachePadded<AtomicU64>,
     engine: Arc<dyn StorageEngine>,
-    relations: Arc<Relations>,
-    snapshot_planes: SnapshotPlanes,
+    pub(super) relations: Arc<Relations>,
+    pub(super) snapshot_planes: Arc<SnapshotPlanes>,
+    active_tx_registry: Arc<ActiveTxRegistry>,
+    pub(super) recency: Arc<RecencyTable>,
+    paging_counters: Arc<PagingCounters>,
+    evictor: Evictor,
     sequences: Arc<SequenceState>,
     sequences_table: TableId,
     /// Single background writer for all storage operations.
@@ -293,6 +318,8 @@ pub struct MoorDB {
     _tmpdir: Option<TempDir>,
     /// Whether this database was opened with an explicit persistent path.
     has_persistent_path: bool,
+    /// Whether pageable relations (`object_propvalues`, `object_verbs`) run in lazy/paged mode.
+    lazy_load: std::sync::atomic::AtomicBool,
 }
 
 impl TransactionContext for MoorDB {
@@ -304,12 +331,26 @@ impl TransactionContext for MoorDB {
         self.commit_writes(ws, enqueued_at)
     }
 
-    fn commit_read_only(&self, snapshot_version: u64, caches: Caches) {
-        self.commit_read_only(snapshot_version, caches);
+    fn commit_read_only(
+        &self,
+        snapshot_version: u64,
+        caches: Option<Caches>,
+        fault_ins: PagedFaultIns,
+    ) {
+        self.commit_read_only(snapshot_version, caches, fault_ins);
     }
 
     fn usage_bytes(&self) -> usize {
         self.usage_bytes()
+    }
+
+    fn snapshot_for_tx(
+        &self,
+        snapshot_version: u64,
+    ) -> Result<Box<dyn crate::storage::EngineSnapshot>, WorldStateError> {
+        self.batch_writer
+            .snapshot(snapshot_version, Duration::from_secs(10))
+            .map_err(WorldStateError::DatabaseError)
     }
 }
 
@@ -321,7 +362,7 @@ impl MoorDB {
 
     /// Create a snapshot-based SnapshotInterface for consistent read-only access
     pub fn create_snapshot(&self) -> Result<Box<dyn SnapshotInterface>, crate::tx::Error> {
-        let published_version = self.snapshot_planes.load_root().version;
+        let published_version = self.snapshot_planes.load_root().commit_version;
         let snapshot = self
             .batch_writer
             .snapshot(published_version, std::time::Duration::from_secs(10))
@@ -349,7 +390,7 @@ impl MoorDB {
     ///
     /// This is an application-level handoff boundary, not an fsync request.
     pub fn wait_for_persistence(&self) -> Result<(), String> {
-        let published_version = self.snapshot_planes.load_root().version;
+        let published_version = self.snapshot_planes.load_root().commit_version;
         self.batch_writer.wait_for_version(published_version)
     }
 
@@ -391,7 +432,9 @@ impl MoorDB {
 
     /// Stop background workers, drain queued persistence work, flush dirty sequences, and sync.
     pub fn stop(&self) -> Result<(), String> {
-        let published_version = self.snapshot_planes.load_root().version;
+        self.evictor.stop();
+
+        let published_version = self.snapshot_planes.load_root().commit_version;
 
         info!(
             "Stopping batch writer (published version: {})",
@@ -449,7 +492,13 @@ impl MoorDB {
 
         let fresh = !engine.table_exists("object_location");
 
-        if !fresh {
+        let test_evict_mode = if config.lazy_load == Some(false) {
+            TestEvictMode::None
+        } else {
+            TestEvictMode::from_env()
+        };
+        let lazy_load = config.is_lazy_load() || test_evict_mode != TestEvictMode::None;
+        let persisted_committed_ts = if !fresh {
             // Load sequences from existing database
             for i in 0..SEQUENCE_COUNT {
                 let seq_value = engine
@@ -473,12 +522,46 @@ impl MoorDB {
                     .unwrap_or(-1);
                 sequences.set_initial(i, seq_value);
             }
-        }
+            engine
+                .get(sequences_table, COMMITTED_TS_KEY)
+                .map_err(|e| DatabaseOpenError::Open {
+                    path: path_buf.clone(),
+                    detail: format!("failed to read committed_ts marker: {e}"),
+                })?
+                .and_then(|b| b.get(..8).and_then(|bytes| bytes.try_into().ok()))
+                .map(|bytes| Timestamp(u64::from_le_bytes(bytes)))
+        } else {
+            None
+        };
 
         let relations = Relations::init(&engine, &config, &path_buf)?;
-        let initial_root =
-            relations.snapshot(0, Timestamp(0), Arc::new(Caches::new()), &path_buf)?;
-        // Seeding rebuilt the property-value chains; the batch writer continues from them.
+        let scan_lazy_timestamps = !fresh && lazy_load && persisted_committed_ts.is_none();
+        let initial_root = relations.snapshot(
+            0,
+            persisted_committed_ts.unwrap_or(Timestamp(0)),
+            Arc::new(Caches::new()),
+            &path_buf,
+            lazy_load,
+            scan_lazy_timestamps,
+        )?;
+        // Legacy pre-Phase-E database opened lazily: persist the recovered committed_ts marker so
+        // subsequent restarts skip the fallback header scan.
+        if scan_lazy_timestamps && initial_root.committed_ts.0 > 0 {
+            engine
+                .commit(&mut std::iter::once(storage::WriteOp::Put {
+                    table: sequences_table,
+                    key: byteview::ByteView::from(COMMITTED_TS_KEY),
+                    value: byteview::ByteView::from(
+                        initial_root.committed_ts.0.to_le_bytes().as_slice(),
+                    ),
+                }))
+                .map_err(|e| DatabaseOpenError::Open {
+                    path: path_buf.clone(),
+                    detail: format!("failed to persist committed_ts marker: {e}"),
+                })?;
+        }
+        // Seeding rebuilt the property-value chains (when eager); in lazy mode this map starts
+        // empty and BatchWriter reconstructs each property's chain on demand.
         let property_value_chains = relations.object_propvalues.provider().take_seeded_chains();
         let start_tx_num = initial_root
             .committed_ts
@@ -488,23 +571,41 @@ impl MoorDB {
                 path: path_buf.clone(),
             })?
             .max(1);
-        let snapshot_planes = SnapshotPlanes::new(Arc::new(initial_root));
+        let snapshot_planes = Arc::new(SnapshotPlanes::new(Arc::new(initial_root)));
+        let active_tx_registry = Arc::new(ActiveTxRegistry::new());
+        let recency = Arc::new(RecencyTable::new());
+        let paging_counters = Arc::new(PagingCounters::default());
         let batch_writer = BatchWriter::with_property_value_state(
             engine.clone(),
             property_value_chains,
             PROPERTY_VALUE_CHAIN_LIMITS,
+        );
+        let evictor = Evictor::start(
+            Arc::clone(&snapshot_planes),
+            Arc::clone(&active_tx_registry),
+            Arc::clone(&recency),
+            batch_writer.completed_version_handle(),
+            Arc::clone(&paging_counters),
+            config.db_cache_mb,
+            config.db_cache_seconds,
+            test_evict_mode,
         );
 
         let s = Arc::new(Self {
             monotonic: CachePadded::new(AtomicU64::new(start_tx_num)),
             relations: Arc::new(relations),
             snapshot_planes,
+            active_tx_registry,
+            recency,
+            paging_counters,
+            evictor,
             sequences,
             sequences_table,
             batch_writer,
             engine,
             _tmpdir: tmpdir,
             has_persistent_path,
+            lazy_load: std::sync::atomic::AtomicBool::new(lazy_load),
         });
 
         Ok((s, fresh))
@@ -539,16 +640,248 @@ impl MoorDB {
             .compact_relations(self.engine.as_ref(), relations)
     }
 
-    /// Mark all relations as fully loaded from their backing providers.
+    /// Mark all non-paged relations as fully loaded from their backing providers.
     /// Call this after bulk import operations to enable optimized reads.
     pub fn mark_all_fully_loaded(&self) {
-        self.snapshot_planes.mark_all_fully_loaded(&self.relations);
+        self.snapshot_planes
+            .mark_all_fully_loaded(&self.relations, self.lazy_load.load(Ordering::Acquire));
+    }
+
+    /// Return a point-in-time snapshot of paging and eviction metrics.
+    pub fn paging_stats(&self) -> PagingStats {
+        let root = self.snapshot_planes.load_root();
+        PagingStats {
+            paged_loads: self.paging_counters.paged_loads.load(Ordering::Relaxed),
+            evictions: self.paging_counters.evictions.load(Ordering::Relaxed),
+            evicted_bytes: self.paging_counters.evicted_bytes.load(Ordering::Relaxed),
+            reloads: self.paging_counters.reloads.load(Ordering::Relaxed),
+            tombstones_gc: self.paging_counters.tombstones_gc.load(Ordering::Relaxed),
+            cached_propvalue_bytes: root.object_propvalues.total_bytes(),
+            cached_verb_bytes: root.object_verbs.total_bytes(),
+            cached_propvalues: root.object_propvalues.len(),
+            cached_verbs: root.object_verbs.len(),
+            propvalue_tombstones: root.object_propvalues.tombstone_count(),
+            verb_tombstones: root.object_verbs.tombstone_count(),
+        }
+    }
+
+    /// Update runtime cache limits (`db_cache_mb` and `db_cache_seconds`).
+    ///
+    /// Passing `Some(0)` or `None` disables a limit. When enabling eviction on a database that was
+    /// opened eagerly (`provider_fully_loaded == true`), executes a race-free barrier so all
+    /// prior deletions are persisted before `provider_fully_loaded` is cleared on paged relations.
+    pub fn set_cache_limits(
+        &self,
+        cache_mb: Option<usize>,
+        cache_seconds: Option<u64>,
+    ) -> Result<(), String> {
+        let enabling = cache_mb.is_some_and(|mb| mb > 0) || cache_seconds.is_some_and(|s| s > 0);
+        if enabling {
+            self.enable_paging_barrier()?;
+        }
+        self.evictor.shared().update_limits(cache_mb, cache_seconds);
+        Ok(())
+    }
+
+    /// Race-free transition from eager (`provider_fully_loaded = true`) to paged mode on
+    /// `object_propvalues` and `object_verbs`.
+    pub(crate) fn enable_paging_barrier(&self) -> Result<(), String> {
+        let root = self.snapshot_planes.load_root();
+        if !root.object_propvalues.is_provider_fully_loaded()
+            && !root.object_verbs.is_provider_fully_loaded()
+        {
+            self.lazy_load.store(true, Ordering::Release);
+            return Ok(());
+        }
+
+        // Step 1: Turn on tombstone tracking while still fully loaded, recording barrier version.
+        let mut barrier_version = 0_u64;
+        self.snapshot_planes.update_non_write_root(|current| {
+            let mut next = (**current).clone();
+            let mut props = current.object_propvalues.fork();
+            props.set_track_tombstones(true);
+            let mut verbs = current.object_verbs.fork();
+            verbs.set_track_tombstones(true);
+            next.object_propvalues = Arc::from(props);
+            next.object_verbs = Arc::from(verbs);
+            barrier_version = current.commit_version;
+            Some(next)
+        });
+
+        // Step 2: Ensure all writes/deletes through `barrier_version` are on disk.
+        self.batch_writer.wait_for_version(barrier_version)?;
+
+        // Step 3: Clear `provider_fully_loaded` on paged relations; any delete > barrier_version
+        // already recorded a tombstone in Step 1.
+        self.lazy_load.store(true, Ordering::Release);
+        self.snapshot_planes.update_non_write_root(|current| {
+            let mut next = (**current).clone();
+            let mut props = current.object_propvalues.fork();
+            props.set_provider_fully_loaded(false);
+            let mut verbs = current.object_verbs.fork();
+            verbs.set_provider_fully_loaded(false);
+            next.object_propvalues = Arc::from(props);
+            next.object_verbs = Arc::from(verbs);
+            Some(next)
+        });
+        Ok(())
+    }
+
+    /// Run one synchronous eviction + tombstone GC cycle according to the current policy.
+    pub fn evict_now(&self) -> usize {
+        self.evictor.shared().run_sweep()
+    }
+
+    /// Synchronously evict all eligible `Present` entries and GC all eligible tombstones.
+    pub fn evict_all(&self) -> Result<usize, String> {
+        self.enable_paging_barrier()?;
+        Ok(self.evictor.shared().evict_all_eligible())
+    }
+
+    /// Synchronously evict a random fraction (`0.0..=1.0`) of eligible entries and GC tombstones.
+    pub fn evict_random(&self, fraction: f64) -> Result<usize, String> {
+        self.enable_paging_barrier()?;
+        Ok(self.evictor.shared().evict_random_eligible(fraction))
+    }
+
+    /// Compare cached `object_propvalues` and `object_verbs` in memory against persisted storage.
+    ///
+    /// Waits for persistence first, then checks that:
+    /// - Every `Present` entry matches storage in value and timestamp.
+    /// - Every `Tombstone` is absent from storage.
+    /// - Every persisted row is either matching `Present` or `NotLoaded` (never mismatched or tombstoned).
+    pub fn audit_consistency(&self) -> Result<(), Vec<String>> {
+        use crate::provider::Provider;
+        use crate::tx::IndexLookup;
+
+        if let Err(err) = self.wait_for_persistence() {
+            return Err(vec![format!("wait_for_persistence failed: {err}")]);
+        }
+
+        let root = self.snapshot_planes.load_root();
+        let mut mismatches = Vec::new();
+
+        // Audit object_propvalues
+        let disk_props = match self
+            .relations
+            .object_propvalues
+            .provider()
+            .scan(&|_, _| true)
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(vec![format!("object_propvalues scan failed: {err}")]),
+        };
+        let mut disk_prop_map: ahash::AHashMap<PropertyKey, (Timestamp, Var)> =
+            ahash::AHashMap::with_capacity(disk_props.len());
+        for (ts, k, v) in disk_props {
+            disk_prop_map.insert(k, (ts, v));
+        }
+
+        for (k, _) in root.object_propvalues.iter_paged_meta() {
+            match root.object_propvalues.lookup_state(k) {
+                IndexLookup::Present { entry, .. } => match disk_prop_map.get(k) {
+                    Some((disk_ts, disk_val)) => {
+                        if *disk_ts != entry.ts || *disk_val != entry.value {
+                            mismatches.push(format!(
+                                "object_propvalues mismatch for {k}: mem=({:?}, {:?}) disk=({:?}, {:?})",
+                                entry.ts, entry.value, disk_ts, disk_val
+                            ));
+                        }
+                    }
+                    None => mismatches.push(format!(
+                        "object_propvalues Present in memory but missing on disk for {k}"
+                    )),
+                },
+                IndexLookup::Tombstone { .. } => {
+                    if disk_prop_map.contains_key(k) {
+                        mismatches.push(format!(
+                            "object_propvalues Tombstone in memory but still present on disk for {k}"
+                        ));
+                    }
+                }
+                IndexLookup::NotLoaded => {}
+            }
+        }
+        if root.object_propvalues.is_provider_fully_loaded() {
+            for k in disk_prop_map.keys() {
+                if !matches!(
+                    root.object_propvalues.lookup_state(k),
+                    IndexLookup::Present { .. }
+                ) {
+                    mismatches.push(format!(
+                        "object_propvalues on disk while provider_fully_loaded=true but absent in memory for {k}"
+                    ));
+                }
+            }
+        }
+
+        // Audit object_verbs
+        let disk_verbs = match self.relations.object_verbs.provider().scan(&|_, _| true) {
+            Ok(rows) => rows,
+            Err(err) => return Err(vec![format!("object_verbs scan failed: {err}")]),
+        };
+        let mut disk_verb_map: ahash::AHashMap<VerbKey, (Timestamp, ProgramType)> =
+            ahash::AHashMap::with_capacity(disk_verbs.len());
+        for (ts, k, v) in disk_verbs {
+            disk_verb_map.insert(k, (ts, v));
+        }
+
+        for (k, _) in root.object_verbs.iter_paged_meta() {
+            match root.object_verbs.lookup_state(k) {
+                IndexLookup::Present { entry, .. } => match disk_verb_map.get(k) {
+                    Some((disk_ts, disk_val)) => {
+                        if *disk_ts != entry.ts || *disk_val != entry.value {
+                            mismatches.push(format!(
+                                "object_verbs mismatch for {k}: mem_ts={:?} disk_ts={:?}",
+                                entry.ts, disk_ts
+                            ));
+                        }
+                    }
+                    None => mismatches.push(format!(
+                        "object_verbs Present in memory but missing on disk for {k}"
+                    )),
+                },
+                IndexLookup::Tombstone { .. } => {
+                    if disk_verb_map.contains_key(k) {
+                        mismatches.push(format!(
+                            "object_verbs Tombstone in memory but still present on disk for {k}"
+                        ));
+                    }
+                }
+                IndexLookup::NotLoaded => {}
+            }
+        }
+        if root.object_verbs.is_provider_fully_loaded() {
+            for k in disk_verb_map.keys() {
+                if !matches!(
+                    root.object_verbs.lookup_state(k),
+                    IndexLookup::Present { .. }
+                ) {
+                    mismatches.push(format!(
+                        "object_verbs on disk while provider_fully_loaded=true but absent in memory for {k}"
+                    ));
+                }
+            }
+        }
+
+        if mismatches.is_empty() {
+            Ok(())
+        } else {
+            Err(mismatches)
+        }
     }
 }
 
 impl MoorDB {
     /// Capture timestamp, snapshot, sequence handles, and forked caches for startup.
+    ///
+    /// Uses wait-free conservative pinning: loads `v_pin`, registers it in `ActiveTxRegistry`
+    /// (with a `SeqCst` fence), and then acquires `(snapshot, caches)`. Because
+    /// `v_pin <= snapshot.commit_version`, no entry or tombstone with
+    /// `commit_version > snapshot.commit_version` can be evicted while the guard lives.
     fn acquire_tx_seed(&self) -> TxSeed {
+        let pin_version = self.snapshot_planes.load_root().commit_version;
+        let active_tx_guard = self.active_tx_registry.register(pin_version);
         let (snapshot, caches) = self.snapshot_planes.acquire_seed_caches();
         TxSeed {
             tx: Tx {
@@ -557,11 +890,14 @@ impl MoorDB {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 ),
                 visible_ts: snapshot.committed_ts,
-                snapshot_version: snapshot.version,
+                snapshot_version: snapshot.commit_version,
             },
             snapshot,
+            snapshot_planes: Arc::clone(&self.snapshot_planes),
             sequences: self.sequences.clone(),
             caches,
+            recency: Arc::clone(&self.recency),
+            active_tx_guard,
         }
     }
 }
@@ -753,9 +1089,9 @@ mod tests {
         db.stop().unwrap();
         drop(db);
 
-        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
-            .unwrap()
-            .0;
+        let mut eager_reopen_cfg = DatabaseConfig::for_test();
+        eager_reopen_cfg.lazy_load = Some(false);
+        let reopened = MoorDB::try_open(Some(path), eager_reopen_cfg).unwrap().0;
         let root = reopened.snapshot_planes.load_root();
         let recovered = root.object_propvalues.index_lookup(&property).unwrap();
         assert_eq!(recovered.value, appended);
@@ -1158,9 +1494,9 @@ mod tests {
         db.stop().unwrap();
         drop(db);
 
-        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
-            .unwrap()
-            .0;
+        let mut eager_reopen_cfg = DatabaseConfig::for_test();
+        eager_reopen_cfg.lazy_load = Some(false);
+        let reopened = MoorDB::try_open(Some(path), eager_reopen_cfg).unwrap().0;
         assert!(
             property_value_records(&reopened)
                 .iter()
@@ -1236,7 +1572,9 @@ mod tests {
         engine.sync().unwrap();
         drop(engine);
 
-        let Err(error) = MoorDB::try_open(Some(path), DatabaseConfig::for_test()) else {
+        let mut eager_reopen_cfg = DatabaseConfig::for_test();
+        eager_reopen_cfg.lazy_load = Some(false);
+        let Err(error) = MoorDB::try_open(Some(path), eager_reopen_cfg) else {
             panic!("database with a corrupt property-value chain was accepted");
         };
         assert!(matches!(
@@ -1349,7 +1687,7 @@ mod tests {
             .0;
         db.set_commit_queue_policy(Duration::ZERO, Duration::from_millis(10));
         let admission = db.batch_writer.hold_all_admission();
-        let root_version = db.snapshot_planes.load_root().version;
+        let root_version = db.snapshot_planes.load_root().commit_version;
         let object = Obj::mk_id(1);
         let mut tx = db.start_transaction();
         tx.set_object_name(&object, "rejected".to_string()).unwrap();
@@ -1357,7 +1695,7 @@ mod tests {
         let error = tx.commit().unwrap_err();
 
         assert!(matches!(error, WorldStateError::DatabaseOverloaded(_)));
-        assert_eq!(db.snapshot_planes.load_root().version, root_version);
+        assert_eq!(db.snapshot_planes.load_root().commit_version, root_version);
         assert!(matches!(
             db.start_transaction().get_object_name(&object),
             Err(WorldStateError::ObjectNotFound(_))
@@ -1371,5 +1709,198 @@ mod tests {
             db.start_transaction().get_object_name(&object).unwrap(),
             "accepted"
         );
+    }
+
+    fn all_engine_kinds() -> Vec<crate::EngineKind> {
+        vec![
+            #[cfg(feature = "engine-fjall")]
+            crate::EngineKind::Fjall,
+            #[cfg(feature = "engine-sqlite")]
+            crate::EngineKind::Sqlite,
+            #[cfg(feature = "engine-redb")]
+            crate::EngineKind::Redb,
+        ]
+    }
+
+    #[test]
+    fn lazy_load_starts_empty_preserves_committed_ts_and_falls_back_on_legacy_db() {
+        for engine_kind in all_engine_kinds() {
+            let tempdir = tempfile::tempdir().unwrap();
+            let path_buf = tempdir.path().join("world.db");
+            let path = path_buf.as_path();
+
+            let mut eager_cfg = DatabaseConfig::for_test();
+            eager_cfg.engine = Some(engine_kind);
+            let db = MoorDB::try_open(Some(path), eager_cfg).unwrap().0;
+
+            let mut tx = db.start_transaction();
+            let object = tx
+                .create_object(
+                    ObjectKind::NextObjid,
+                    ObjAttrs::new(NOTHING, NOTHING, NOTHING, BitEnum::new(), "lazy test"),
+                )
+                .unwrap();
+            let prop_uuid = tx
+                .define_property(
+                    &object,
+                    &object,
+                    Symbol::mk("greeting"),
+                    &object,
+                    BitEnum::new(),
+                    Some(v_str("hello")),
+                )
+                .unwrap();
+            let CommitResult::Success {
+                timestamp: commit_ts,
+                ..
+            } = tx.commit().unwrap()
+            else {
+                panic!("initial commit failed");
+            };
+            db.stop().unwrap();
+            drop(db);
+
+            // Reopen with lazy_load = true: object_propvalues and object_verbs start empty,
+            // committed_ts is restored from persisted COMMITTED_TS_KEY.
+            let mut lazy_cfg = DatabaseConfig::for_test();
+            lazy_cfg.engine = Some(engine_kind);
+            lazy_cfg.lazy_load = Some(true);
+            let reopened = MoorDB::try_open(Some(path), lazy_cfg.clone()).unwrap().0;
+            {
+                let root = reopened.snapshot_planes.load_root();
+                assert_eq!(root.object_propvalues.len(), 0);
+                assert_eq!(root.object_verbs.len(), 0);
+                assert!(!root.object_propvalues.is_provider_fully_loaded());
+                assert!(!root.object_verbs.is_provider_fully_loaded());
+                assert_eq!(root.committed_ts, Timestamp(commit_ts));
+            }
+            let tx = reopened.start_transaction();
+            assert_eq!(
+                tx.retrieve_property(&object, prop_uuid).unwrap().0,
+                Some(v_str("hello"))
+            );
+            drop(tx);
+            reopened.stop().unwrap();
+            drop(reopened);
+
+            // Simulate a pre-E2 legacy DB by deleting COMMITTED_TS_KEY from sequences.
+            let engine = open_engine(path, &lazy_cfg).unwrap();
+            let sequences = engine
+                .open_table("sequences", &TableConfig::default())
+                .unwrap();
+            engine
+                .commit(&mut std::iter::once(WriteOp::Delete {
+                    table: sequences,
+                    key: ByteView::from(COMMITTED_TS_KEY),
+                }))
+                .unwrap();
+            engine.sync().unwrap();
+            drop(engine);
+
+            // Reopen lazily: header-only fallback recovers committed_ts and re-persists it.
+            let legacy = MoorDB::try_open(Some(path), lazy_cfg.clone()).unwrap().0;
+            {
+                let root = legacy.snapshot_planes.load_root();
+                assert_eq!(root.object_propvalues.len(), 0);
+                assert_eq!(root.object_verbs.len(), 0);
+                assert_eq!(root.committed_ts, Timestamp(commit_ts));
+            }
+            let persisted_ts = legacy
+                .engine
+                .get(legacy.sequences_table, COMMITTED_TS_KEY)
+                .unwrap()
+                .expect("legacy fallback should persist COMMITTED_TS_KEY");
+            assert_eq!(
+                u64::from_le_bytes(persisted_ts.as_ref().try_into().unwrap()),
+                commit_ts
+            );
+            legacy.stop().unwrap();
+        }
+    }
+
+    #[test]
+    fn lazy_load_list_append_overwrite_and_clear_maintain_clean_chains() {
+        for engine_kind in all_engine_kinds() {
+            let tempdir = tempfile::tempdir().unwrap();
+            let path_buf = tempdir.path().join("world.db");
+            let path = path_buf.as_path();
+
+            let mut cfg = DatabaseConfig::for_test();
+            cfg.engine = Some(engine_kind);
+            cfg.lazy_load = Some(true);
+
+            let db = MoorDB::try_open(Some(path), cfg.clone()).unwrap().0;
+            let mut tx = db.start_transaction();
+            let object = tx
+                .create_object(
+                    ObjectKind::NextObjid,
+                    ObjAttrs::new(NOTHING, NOTHING, NOTHING, BitEnum::new(), "append test"),
+                )
+                .unwrap();
+            let prop_uuid = tx
+                .define_property(
+                    &object,
+                    &object,
+                    Symbol::mk("items"),
+                    &object,
+                    BitEnum::new(),
+                    Some(v_list(&[v_int(1), v_int(2)])),
+                )
+                .unwrap();
+            assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
+            db.stop().unwrap();
+            drop(db);
+
+            // Reopen lazily (cold property_value_chains cache and empty object_propvalues index).
+            let reopened = MoorDB::try_open(Some(path), cfg.clone()).unwrap().0;
+            assert_eq!(
+                reopened.snapshot_planes.load_root().object_propvalues.len(),
+                0
+            );
+
+            let mut tx = reopened.start_transaction();
+            let current = tx.retrieve_property(&object, prop_uuid).unwrap().0.unwrap();
+            let appended = current.push(&v_int(3)).unwrap();
+            tx.set_property(&object, prop_uuid, appended.clone())
+                .unwrap();
+            assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
+            reopened.wait_for_persistence().unwrap();
+
+            // Must have produced a ListAppend record (thanks to base_index overlay + lazy chain load).
+            let records = property_value_records(&reopened);
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0].2, PropertyValueRecordKind::Full);
+            assert_eq!(records[1].2, PropertyValueRecordKind::ListAppend);
+            assert!(records[1].1 > records[0].1);
+            reopened.stop().unwrap();
+            drop(reopened);
+
+            // Reopen again lazily, verify reconstruction, then overwrite and ensure old chain is pruned.
+            let reopened2 = MoorDB::try_open(Some(path), cfg.clone()).unwrap().0;
+            let mut tx = reopened2.start_transaction();
+            assert_eq!(
+                tx.retrieve_property(&object, prop_uuid).unwrap().0,
+                Some(appended)
+            );
+            tx.set_property(&object, prop_uuid, v_list(&[v_int(99)]))
+                .unwrap();
+            assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
+            reopened2.wait_for_persistence().unwrap();
+
+            let records = property_value_records(&reopened2);
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].2, PropertyValueRecordKind::Full);
+            reopened2.stop().unwrap();
+            drop(reopened2);
+
+            // Reopen lazily once more and clear property; no orphan records may remain.
+            let reopened3 = MoorDB::try_open(Some(path), cfg).unwrap().0;
+            let mut tx = reopened3.start_transaction();
+            tx.clear_property(&object, prop_uuid).unwrap();
+            assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
+            reopened3.wait_for_persistence().unwrap();
+            assert!(property_value_records(&reopened3).is_empty());
+            reopened3.stop().unwrap();
+        }
     }
 }

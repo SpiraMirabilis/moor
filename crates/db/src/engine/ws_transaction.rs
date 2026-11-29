@@ -150,6 +150,15 @@ where
 }
 
 impl WorldStateTransaction {
+    /// Record per-object recency for paged eviction with 1-entry transaction-local dedup.
+    #[inline]
+    fn touch_obj(&self, obj: Obj) {
+        if self.last_touched_obj.get() != Some(obj) {
+            self.last_touched_obj.set(Some(obj));
+            self.recency.touch(obj);
+        }
+    }
+
     pub fn object_valid(&self, obj: &Obj) -> Result<bool, WorldStateError> {
         match self.object_flags.has_domain(obj) {
             Ok(is_valid) => Ok(is_valid),
@@ -538,6 +547,7 @@ impl WorldStateTransaction {
             self.prop_perm_memo
                 .invalidate_known_for_holder(&PropertyKey::new(&descendant, uuid));
         }
+        self.recency.remove(obj);
 
         Ok(())
     }
@@ -683,6 +693,9 @@ impl WorldStateTransaction {
         for (descendant, uuid) in descendant_prop_keys {
             self.prop_perm_memo
                 .invalidate_known_for_holder(&PropertyKey::new(&descendant, uuid));
+        }
+        for obj in objects {
+            self.recency.remove(obj);
         }
 
         Ok(())
@@ -1020,6 +1033,7 @@ impl WorldStateTransaction {
     }
 
     pub fn get_verb_program(&self, obj: &Obj, uuid: Uuid) -> Result<ProgramType, WorldStateError> {
+        self.touch_obj(*obj);
         let r = self
             .object_verbs
             .get(&VerbKey::new(obj, uuid))
@@ -1344,6 +1358,8 @@ impl WorldStateTransaction {
             upsert(edit.object_verbs, VerbKey::new(obj, uuid), program)
                 .map_err(|e| database_error(&e, format!("Error setting verb binary: {e:?}")))?;
         }
+        drop(edit);
+        self.touch_obj(*obj);
         Ok(())
     }
 
@@ -1385,6 +1401,8 @@ impl WorldStateTransaction {
 
         upsert(edit.object_verbs, VerbKey::new(oid, uuid), program)
             .map_err(|e| database_error(&e, format!("Error setting verb binary: {e:?}")))?;
+        drop(edit);
+        self.touch_obj(*oid);
 
         Ok(uuid)
     }
@@ -1623,6 +1641,7 @@ impl WorldStateTransaction {
             return Err(WorldStateError::PropertyTypeMismatch);
         }
         let holder = PropertyKey::new(obj, uuid);
+        self.touch_obj(*obj);
 
         // Set the property value
         self.object_propvalues
@@ -1873,6 +1892,7 @@ impl WorldStateTransaction {
         definition: PropDef,
     ) -> Result<moor_common::model::PropertySnapshot, WorldStateError> {
         let holder = PropertyKey::new(obj, definition.uuid());
+        self.touch_obj(*obj);
         let value = self.object_propvalues.get(&holder).map_err(|e| {
             database_error(&e, format!("Error reading local property value: {e:?}"))
         })?;
@@ -1896,6 +1916,7 @@ impl WorldStateTransaction {
         obj: &Obj,
         uuid: Uuid,
     ) -> Result<(Option<Var>, PropPerms), WorldStateError> {
+        self.touch_obj(*obj);
         let r = self
             .object_propvalues
             .get(&PropertyKey::new(obj, uuid))
@@ -1939,6 +1960,7 @@ impl WorldStateTransaction {
                             database_error(&e, format!("Error getting property value: {e:?}"))
                         })?;
                     if let Some(value) = value {
+                        self.touch_obj(search_obj);
                         return Ok((value, perms, true));
                     }
                 }
@@ -2126,6 +2148,7 @@ impl WorldStateTransaction {
                             database_error(&e, format!("Error getting property value: {e:?}"))
                         })?;
                     if let Some(value) = value {
+                        self.touch_obj(search_obj);
                         return Ok((propdef, value, perms, true));
                     }
                 }
@@ -2186,9 +2209,14 @@ impl WorldStateTransaction {
             }
         };
 
-        // Did we have any mutations at all?  If not, just fire and forget the verb cache and
-        // return immediate success.
+        // Did we have any mutations at all? If not, publish any updated resolution caches and/or
+        // paged fault-ins while `_active_tx_guard` is still held, then return immediate success.
         if !self.has_mutations() {
+            let active_tx_guard = self.active_tx_guard;
+            let fault_ins = crate::engine::moor_db::PagedFaultIns {
+                object_propvalues: self.object_propvalues.take_faulted_present(),
+                object_verbs: self.object_verbs.take_faulted_present(),
+            };
             let caches_changed = self
                 .verb_resolution_cache
                 .if_forked()
@@ -2197,16 +2225,16 @@ impl WorldStateTransaction {
                     .prop_resolution_cache
                     .if_forked()
                     .is_some_and(|cache| cache.has_changed());
-            if caches_changed {
-                self.db.commit_read_only(
-                    self.tx.snapshot_version,
-                    Caches {
-                        verb_resolution_cache: self.verb_resolution_cache.into_inner(),
-                        prop_resolution_cache: self.prop_resolution_cache.into_inner(),
-                        ancestry_cache: self.ancestry_cache.into_inner(),
-                    },
-                );
+            if caches_changed || !fault_ins.is_empty() {
+                let caches = caches_changed.then(|| Caches {
+                    verb_resolution_cache: self.verb_resolution_cache.into_inner(),
+                    prop_resolution_cache: self.prop_resolution_cache.into_inner(),
+                    ancestry_cache: self.ancestry_cache.into_inner(),
+                });
+                self.db
+                    .commit_read_only(self.tx.snapshot_version, caches, fault_ins);
             }
+            drop(active_tx_guard);
             let result = CommitResult::Success {
                 mutations_made: false,
                 timestamp: 0, // Read-only transactions don't have meaningful timestamps
@@ -2557,7 +2585,9 @@ impl WorldStateTransaction {
                     let new_holder = VerbKey::new(&new_obj, verb.uuid());
 
                     // Move verb program if it exists
-                    if let Ok(Some(program)) = edit.object_verbs.get(&old_holder) {
+                    if let Some(program) = edit.object_verbs.get(&old_holder).map_err(|e| {
+                        database_error(&e, format!("Error reading old verb program: {e:?}"))
+                    })? {
                         edit.object_verbs.delete(&old_holder).map_err(|e| {
                             database_error(&e, format!("Error deleting old verb program: {e:?}"))
                         })?;
@@ -2614,13 +2644,10 @@ impl WorldStateTransaction {
                 }
             }
 
-            // Move all property values for this object
-            let all_prop_values = edit
-                .object_propvalues
-                .scan(&|holder, _value| &holder.obj() == old_obj)
-                .map_err(|e| {
-                    database_error(&e, format!("Error scanning property values: {e:?}"))
-                })?;
+            // Move all property values for this object via Obj key prefix range scan.
+            let all_prop_values = edit.object_propvalues.scan_for_obj(old_obj).map_err(|e| {
+                database_error(&e, format!("Error scanning property values: {e:?}"))
+            })?;
 
             for (old_holder, value) in all_prop_values {
                 let new_holder = PropertyKey::new(&new_obj, old_holder.uuid());
@@ -2686,20 +2713,20 @@ impl WorldStateTransaction {
     ) -> Result<Vec<(Obj, HashSet<Obj>)>, WorldStateError> {
         let mut reference_map = std::collections::HashMap::new();
 
-        // Scan ALL property values directly - this catches inherited property overrides
-        // that would be missed by only scanning propdefs per object. When a child object
-        // overrides an inherited property, the value is stored in object_propvalues under
-        // the child's obj id, but the propdef only exists on the parent.
-        let all_propvalues = self
-            .object_propvalues
-            .get_all()
-            .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
-
-        for (holder, prop_value) in all_propvalues {
-            let obj = holder.obj;
-            let obj_refs = reference_map.entry(obj).or_insert_with(HashSet::new);
-            crate::model::extract_anonymous_refs(&prop_value, obj_refs);
-        }
+        // Stream ALL property values directly without populating the in-memory paged index.
+        // This catches inherited property overrides whose propdef only exists on an ancestor.
+        let storage_snapshot = if self.object_propvalues.is_provider_fully_loaded() {
+            None
+        } else {
+            Some(self.db.snapshot_for_tx(self.tx.snapshot_version)?)
+        };
+        self.object_propvalues
+            .for_each_streaming(storage_snapshot.as_deref(), |holder, prop_value| {
+                let obj = holder.obj;
+                let obj_refs = reference_map.entry(obj).or_insert_with(HashSet::new);
+                crate::model::extract_anonymous_refs(prop_value, obj_refs);
+            })
+            .map_err(|e| database_error(&e, format!("Error scanning property values: {e:?}")))?;
 
         let all_metadata = self
             .entity_metadata

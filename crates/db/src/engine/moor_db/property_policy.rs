@@ -49,7 +49,12 @@ impl RelationWorkingSets {
         for object in &self.owner_change_reads {
             macro_rules! validate {
                 ($field:ident) => {
-                    if !relation_key_unchanged(self.$field.base_index(), &*current.$field, object) {
+                    if !relation_key_unchanged(
+                        self.$field.base_index(),
+                        &*current.$field,
+                        object,
+                        0,
+                    ) {
                         return Err(make_conflict_info(
                             Symbol::mk(stringify!($field)),
                             object,
@@ -67,14 +72,17 @@ impl RelationWorkingSets {
                 self.object_propflags.base_index(),
                 &*current.object_propflags,
                 key,
+                0,
             ) && relation_key_unchanged(
                 self.object_propdefs.base_index(),
                 &*current.object_propdefs,
                 &key.obj(),
+                0,
             ) && relation_key_unchanged(
                 self.object_flags.base_index(),
                 &*current.object_flags,
                 &key.obj(),
+                0,
             );
             if !unchanged {
                 return Err(make_conflict_info(
@@ -94,6 +102,7 @@ impl RelationWorkingSets {
                 self.object_propflags.base_index(),
                 &*current.object_propflags,
                 key,
+                0,
             ) {
                 return Err(make_conflict_info(
                     Symbol::mk("object_propflags"),
@@ -116,6 +125,7 @@ impl RelationWorkingSets {
                             self.$field.base_index(),
                             &*current.$field,
                             &$key,
+                            0,
                         ) {
                             return Err(make_conflict_info(
                                 Symbol::mk(stringify!($field)),

@@ -4505,6 +4505,7 @@ dependencies = [
  "moor-schema",
  "moor-var",
  "oneshot",
+ "papaya",
  "parking_lot",
  "pastey",
  "planus",

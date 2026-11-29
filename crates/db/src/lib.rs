@@ -33,7 +33,7 @@ mod tx;
 
 use crate::engine::MoorDB;
 
-pub use engine::DatabaseRelation;
+pub use engine::{DatabaseRelation, PagingStats};
 pub use storage::EngineKind;
 
 pub use api::world_state::DbWorldState;
@@ -205,6 +205,20 @@ pub trait Database: Send + Sync + WorldStateSource {
     fn storage_paths(&self) -> Vec<PathBuf> {
         Vec::new()
     }
+
+    /// Update runtime cache limits (`db_cache_mb` and `db_cache_seconds`) for paged relations.
+    fn set_cache_limits(
+        &self,
+        _cache_mb: Option<usize>,
+        _cache_seconds: Option<u64>,
+    ) -> Result<(), WorldStateError> {
+        Ok(())
+    }
+
+    /// Return point-in-time paging and eviction metrics, when supported.
+    fn paging_stats(&self) -> Option<PagingStats> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -234,6 +248,46 @@ impl TxDB {
         self.storage
             .wait_for_persistence()
             .map_err(WorldStateError::DatabaseError)
+    }
+
+    /// Return point-in-time paging and eviction metrics.
+    pub fn paging_stats(&self) -> PagingStats {
+        self.storage.paging_stats()
+    }
+
+    /// Update runtime cache limits (`db_cache_mb` and `db_cache_seconds`).
+    pub fn set_cache_limits(
+        &self,
+        cache_mb: Option<usize>,
+        cache_seconds: Option<u64>,
+    ) -> Result<(), WorldStateError> {
+        self.storage
+            .set_cache_limits(cache_mb, cache_seconds)
+            .map_err(WorldStateError::DatabaseError)
+    }
+
+    /// Synchronously run one eviction + tombstone GC cycle according to the current policy.
+    pub fn evict_now(&self) -> usize {
+        self.storage.evict_now()
+    }
+
+    /// Synchronously evict all eligible cached entries and GC eligible tombstones.
+    pub fn evict_all(&self) -> Result<usize, WorldStateError> {
+        self.storage
+            .evict_all()
+            .map_err(WorldStateError::DatabaseError)
+    }
+
+    /// Synchronously evict a random fraction (`0.0..=1.0`) of eligible cached entries.
+    pub fn evict_random(&self, fraction: f64) -> Result<usize, WorldStateError> {
+        self.storage
+            .evict_random(fraction)
+            .map_err(WorldStateError::DatabaseError)
+    }
+
+    /// Compare cached paged relations in memory against persisted storage.
+    pub fn audit_consistency(&self) -> Result<(), Vec<String>> {
+        self.storage.audit_consistency()
     }
 }
 
@@ -306,5 +360,19 @@ impl Database for TxDB {
 
     fn storage_paths(&self) -> Vec<PathBuf> {
         self.storage.storage_paths()
+    }
+
+    fn set_cache_limits(
+        &self,
+        cache_mb: Option<usize>,
+        cache_seconds: Option<u64>,
+    ) -> Result<(), WorldStateError> {
+        self.storage
+            .set_cache_limits(cache_mb, cache_seconds)
+            .map_err(WorldStateError::DatabaseError)
+    }
+
+    fn paging_stats(&self) -> Option<PagingStats> {
+        Some(self.storage.paging_stats())
     }
 }

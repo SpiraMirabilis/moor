@@ -21,7 +21,7 @@ use std::{sync::Arc, time::Duration};
 use tracing::warn;
 
 use super::{
-    indexes::RelationIndex,
+    indexes::{IndexLookup, RelationIndex},
     resolve::{ConflictResolver, Resolution},
     transaction::{Op, OpType, WorkingSet},
 };
@@ -170,84 +170,90 @@ where
             }
 
             // Check local to see if we have one first, to see if there's a conflict.
-            if let Some(local_entry) = self.index.index_lookup(domain) {
-                // If what we have is an insert, and there's something already there, that's a
-                // conflict.
-                if op.operation.is_insert() {
-                    let base = base_index
-                        .index_lookup(domain)
-                        .map(|e| (e.ts, e.value.clone()));
-                    let theirs = Some((local_entry.ts, local_entry.value.clone()));
-                    let conflict = self.make_potential_conflict(
-                        domain,
-                        ConflictType::InsertDuplicate,
-                        base,
-                        theirs,
-                        op,
-                    );
-                    match resolver.resolve(&conflict)? {
-                        Resolution::Accept => continue,
-                        Resolution::Rewrite(new_val) => {
-                            op.operation = OpType::Insert(new_val);
-                            continue;
+            let known_absent = match self.index.lookup_state(domain) {
+                IndexLookup::Present {
+                    entry: local_entry, ..
+                } => {
+                    // If what we have is an insert, and there's something already there, that's a
+                    // conflict.
+                    if op.operation.is_insert() {
+                        let base = base_index
+                            .index_lookup(domain)
+                            .map(|e| (e.ts, e.value.clone()));
+                        let theirs = Some((local_entry.ts, local_entry.value.clone()));
+                        let conflict = self.make_potential_conflict(
+                            domain,
+                            ConflictType::InsertDuplicate,
+                            base,
+                            theirs,
+                            op,
+                        );
+                        match resolver.resolve(&conflict)? {
+                            Resolution::Accept => continue,
+                            Resolution::Rewrite(new_val) => {
+                                op.operation = OpType::Insert(new_val);
+                                continue;
+                            }
                         }
                     }
-                }
 
-                let ts = local_entry.ts;
-                // A clobber write can publish an older transaction timestamp.
-                // Any version change conflicts, regardless of timestamp order.
-                if ts != op.read_ts {
-                    let base = base_index
-                        .index_lookup(domain)
-                        .map(|e| (e.ts, e.value.clone()));
-                    let theirs = Some((local_entry.ts, local_entry.value.clone()));
-                    let conflict = self.make_potential_conflict(
-                        domain,
-                        ConflictType::ConcurrentWrite,
-                        base,
-                        theirs,
-                        op,
-                    );
-                    match resolver.resolve(&conflict)? {
-                        Resolution::Accept => continue,
-                        Resolution::Rewrite(new_val) => {
-                            op.operation = OpType::Update(new_val);
-                            continue;
+                    let ts = local_entry.ts;
+                    // A clobber write can publish an older transaction timestamp.
+                    // Any version change conflicts, regardless of timestamp order.
+                    if ts != op.read_ts {
+                        let base = base_index
+                            .index_lookup(domain)
+                            .map(|e| (e.ts, e.value.clone()));
+                        let theirs = Some((local_entry.ts, local_entry.value.clone()));
+                        let conflict = self.make_potential_conflict(
+                            domain,
+                            ConflictType::ConcurrentWrite,
+                            base,
+                            theirs,
+                            op,
+                        );
+                        match resolver.resolve(&conflict)? {
+                            Resolution::Accept => continue,
+                            Resolution::Rewrite(new_val) => {
+                                op.operation = OpType::Update(new_val);
+                                continue;
+                            }
                         }
                     }
-                }
-                // If the transactions *write stamp* is earlier than the read stamp, that's a
-                // conflict indicating that the transaction is trying to update something
-                // it should not have read.
-                // (This only happens because we're not able to early-bail on update operations
-                // like this, so there's some waste here.)
-                if op.read_ts > op.write_ts {
-                    let base = base_index
-                        .index_lookup(domain)
-                        .map(|e| (e.ts, e.value.clone()));
-                    let theirs = Some((local_entry.ts, local_entry.value.clone()));
-                    let conflict = self.make_potential_conflict(
-                        domain,
-                        ConflictType::StaleRead,
-                        base,
-                        theirs,
-                        op,
-                    );
-                    match resolver.resolve(&conflict)? {
-                        Resolution::Accept => continue,
-                        Resolution::Rewrite(new_val) => {
-                            // If we rewrite a stale read, we assume the new value is valid for the current state
-                            op.operation = OpType::Update(new_val);
-                            continue;
+                    // If the transactions *write stamp* is earlier than the read stamp, that's a
+                    // conflict indicating that the transaction is trying to update something
+                    // it should not have read.
+                    // (This only happens because we're not able to early-bail on update operations
+                    // like this, so there's some waste here.)
+                    if op.read_ts > op.write_ts {
+                        let base = base_index
+                            .index_lookup(domain)
+                            .map(|e| (e.ts, e.value.clone()));
+                        let theirs = Some((local_entry.ts, local_entry.value.clone()));
+                        let conflict = self.make_potential_conflict(
+                            domain,
+                            ConflictType::StaleRead,
+                            base,
+                            theirs,
+                            op,
+                        );
+                        match resolver.resolve(&conflict)? {
+                            Resolution::Accept => continue,
+                            Resolution::Rewrite(new_val) => {
+                                // If we rewrite a stale read, we assume the new value is valid for the current state
+                                op.operation = OpType::Update(new_val);
+                                continue;
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
-            }
+                IndexLookup::Tombstone { .. } => true,
+                IndexLookup::NotLoaded => self.index.is_provider_fully_loaded(),
+            };
 
             // Otherwise, pull from upstream and fetch to cache and check for conflict.
-            if let Some((ts, codomain)) = if self.index.is_provider_fully_loaded() {
+            if let Some((ts, codomain)) = if known_absent {
                 None
             } else {
                 self.source.get(domain)?

@@ -505,16 +505,48 @@ pub struct DatabaseArgs {
         help = "Storage engine to use for new databases (existing databases are auto-detected)"
     )]
     pub db_engine: Option<DbEngineArg>,
+
+    #[arg(
+        long,
+        value_name = "MIB",
+        help = "Memory budget in MiB for paged property values and verb programs (0 disables; takes precedence over --db-cache-seconds)"
+    )]
+    pub db_cache_mb: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        help = "Evict paged property values and verb programs for objects idle at least this many seconds (0 disables; ignored when --db-cache-mb is set)"
+    )]
+    pub db_cache_seconds: Option<u64>,
+
+    #[arg(
+        long,
+        help = "Start property values and verb programs lazily without a full startup seed (enabled automatically when --db-cache-mb or --db-cache-seconds is set)"
+    )]
+    pub db_lazy_load: bool,
 }
 
 impl DatabaseArgs {
     pub(crate) fn has_config_overrides(&self) -> bool {
         self.db_engine.is_some()
+            || self.db_cache_mb.is_some()
+            || self.db_cache_seconds.is_some()
+            || self.db_lazy_load
     }
 
     pub(crate) fn merge_config(&self, db_config: &mut DatabaseConfig) -> Result<(), eyre::Report> {
         if let Some(engine) = self.db_engine {
             db_config.engine = Some(engine.into());
+        }
+        if let Some(cache_mb) = self.db_cache_mb {
+            db_config.db_cache_mb = Some(cache_mb);
+        }
+        if let Some(cache_seconds) = self.db_cache_seconds {
+            db_config.db_cache_seconds = Some(cache_seconds);
+        }
+        if self.db_lazy_load {
+            db_config.lazy_load = Some(true);
         }
         Ok(())
     }

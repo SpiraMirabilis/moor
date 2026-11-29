@@ -12,12 +12,14 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::{
-    Error, ErrorCode, Symbol, Var,
+    ByteSized, Error, ErrorCode, Symbol, Var,
     program::{
+        Decl,
         labels::{JumpLabel, Label, Offset},
         names::{Name, Names},
         opcode::{
             ForRangeOperand, ForSequenceOperand, ListComprehend, Op, RangeComprehend, ScatterArgs,
+            ScatterLabel,
         },
     },
 };
@@ -346,6 +348,103 @@ impl Program {
             last_line_num = *line_no
         }
         last_line_num
+    }
+}
+
+impl ByteSized for CatchType {
+    fn size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::Any => 0,
+                Self::Errors(errs) => errs.len() * std::mem::size_of::<Error>(),
+                Self::Literal(errs) => errs.len() * std::mem::size_of::<Error>(),
+            }
+    }
+}
+
+impl ByteSized for LiteralCatches {
+    fn size_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|arm| std::mem::size_of::<LiteralCatch>() + arm.handler.0.size_bytes())
+            .sum()
+    }
+}
+
+impl ByteSized for SourceDeclarations {
+    fn size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.main.len() * std::mem::size_of::<DeclarationSite>()
+            + self
+                .forks
+                .iter()
+                .map(|f| {
+                    std::mem::size_of::<Vec<DeclarationSite>>()
+                        + f.len() * std::mem::size_of::<DeclarationSite>()
+                })
+                .sum::<usize>()
+    }
+}
+
+impl ByteSized for PrgInner {
+    fn size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.literal_catches.size_bytes()
+            + self
+                .literals
+                .iter()
+                .map(ByteSized::size_bytes)
+                .sum::<usize>()
+            + self.jump_labels.len() * std::mem::size_of::<JumpLabel>()
+            + self.var_names.decls.len()
+                * (std::mem::size_of::<Name>() + std::mem::size_of::<Decl>())
+            + self
+                .scatter_tables
+                .iter()
+                .map(|s| {
+                    std::mem::size_of::<ScatterArgs>()
+                        + s.labels.len() * std::mem::size_of::<ScatterLabel>()
+                })
+                .sum::<usize>()
+            + self.for_sequence_operands.len() * std::mem::size_of::<ForSequenceOperand>()
+            + self.for_range_operands.len() * std::mem::size_of::<ForRangeOperand>()
+            + self.range_comprehensions.len() * std::mem::size_of::<RangeComprehend>()
+            + self.list_comprehensions.len() * std::mem::size_of::<ListComprehend>()
+            + self.error_operands.len() * std::mem::size_of::<ErrorCode>()
+            + self
+                .lambda_programs
+                .iter()
+                .map(ByteSized::size_bytes)
+                .sum::<usize>()
+            + self.main_vector.len() * std::mem::size_of::<Op>()
+            + self
+                .fork_vectors
+                .iter()
+                .map(|(_, ops)| {
+                    std::mem::size_of::<(usize, Vec<Op>)>() + ops.len() * std::mem::size_of::<Op>()
+                })
+                .sum::<usize>()
+            + self.fork_max_stacks.len() * std::mem::size_of::<usize>()
+            + self.fork_max_scope_depths.len() * std::mem::size_of::<usize>()
+            + self.line_number_spans.len() * std::mem::size_of::<(usize, usize)>()
+            + self
+                .fork_line_number_spans
+                .iter()
+                .map(|s| {
+                    std::mem::size_of::<Vec<(usize, usize)>>()
+                        + s.len() * std::mem::size_of::<(usize, usize)>()
+                })
+                .sum::<usize>()
+            + self
+                .source_declarations
+                .as_ref()
+                .map_or(0, ByteSized::size_bytes)
+    }
+}
+
+impl ByteSized for Program {
+    fn size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.0.size_bytes()
     }
 }
 

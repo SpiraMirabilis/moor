@@ -110,13 +110,14 @@ where
     /// Apply index ops with perf counters.
     fn apply_batch_instrumented(
         index: &mut Box<dyn RelationIndex<Domain, Codomain>>,
+        commit_version: u64,
         inserts: Vec<IndexInsert<Domain, Codomain>>,
         tombstones: Vec<IndexTombstone<Domain>>,
     ) {
         let index_ops = inserts.len() + tombstones.len();
         if index_ops > 0 {
             let start = Instant::now();
-            index.apply_batch(inserts, tombstones);
+            index.apply_batch_versioned(commit_version, inserts, tombstones);
             let elapsed_nanos = start.elapsed().as_nanos() as u64;
             db_counters().timers_rare.record_elapsed(
                 WorldStateTimerOp::ApplyIndexInsert,
@@ -127,6 +128,15 @@ where
 
     /// Update the imbl index from the working set without touching the provider.
     pub fn prepare_indexes(&mut self, working_set: &WorkingSet<Domain, Codomain>) {
+        self.prepare_indexes_versioned(working_set, 0);
+    }
+
+    /// Update the imbl index from the working set, stamping paged entries with `commit_version`.
+    pub fn prepare_indexes_versioned(
+        &mut self,
+        working_set: &WorkingSet<Domain, Codomain>,
+        commit_version: u64,
+    ) {
         if working_set.provider_fully_loaded() {
             self.index.set_provider_fully_loaded(true);
         }
@@ -151,7 +161,7 @@ where
             }
         }
 
-        Self::apply_batch_instrumented(&mut self.index, inserts, tombstones);
+        Self::apply_batch_instrumented(&mut self.index, commit_version, inserts, tombstones);
     }
 
     /// Borrow the updated index for snapshot building without consuming self.
@@ -174,6 +184,16 @@ where
         existing: &Arc<dyn RelationIndex<Domain, Codomain>>,
         working_set: &WorkingSet<Domain, Codomain>,
     ) -> Arc<dyn RelationIndex<Domain, Codomain>> {
+        self.rebased_snapshot_index_versioned(existing, working_set, 0)
+    }
+
+    /// Rebuild a dirty snapshot index onto `existing`, stamping paged entries with `commit_version`.
+    pub fn rebased_snapshot_index_versioned(
+        &self,
+        existing: &Arc<dyn RelationIndex<Domain, Codomain>>,
+        working_set: &WorkingSet<Domain, Codomain>,
+        commit_version: u64,
+    ) -> Arc<dyn RelationIndex<Domain, Codomain>> {
         if !self.dirty {
             return existing.clone();
         }
@@ -184,7 +204,7 @@ where
         }
 
         let (inserts, tombstones) = Self::collect_index_ops(working_set);
-        rebased.apply_batch(inserts, tombstones);
+        rebased.apply_batch_versioned(commit_version, inserts, tombstones);
         Arc::from(rebased)
     }
 

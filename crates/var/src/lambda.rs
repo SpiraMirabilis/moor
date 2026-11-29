@@ -12,8 +12,11 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::{
-    Var,
-    program::{opcode::ScatterArgs, program::Program},
+    ByteSized, Var,
+    program::{
+        opcode::{ScatterArgs, ScatterLabel},
+        program::Program,
+    },
 };
 use triomphe::Arc;
 
@@ -62,5 +65,23 @@ impl Lambda {
             captured_env: self.0.captured_env.clone(),
             self_var: self.0.self_var,
         }))
+    }
+}
+
+impl ByteSized for Lambda {
+    fn size_bytes(&self) -> usize {
+        std::mem::size_of::<Lambda>()
+            + std::mem::size_of::<LambdaInner>()
+            + self.0.params.labels.len() * std::mem::size_of::<ScatterLabel>()
+            + self.0.body.size_bytes()
+            + self
+                .0
+                .captured_env
+                .iter()
+                .map(|frame| {
+                    std::mem::size_of::<Vec<Var>>()
+                        + frame.iter().map(ByteSized::size_bytes).sum::<usize>()
+                })
+                .sum::<usize>()
     }
 }

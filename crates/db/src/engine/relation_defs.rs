@@ -23,15 +23,74 @@ pub(crate) enum RebaseCheck {
 }
 
 /// Return whether a key has the same authoritative state in two relation indexes.
+///
+/// For eager relations (`!is_paged()`), both indexes must be `provider_fully_loaded` and hold
+/// the same optional timestamp.
+///
+/// For paged relations (`is_paged()`), the transaction holds an `ActiveTxGuard` pinning
+/// `v_pin <= checked_commit_version`, which guarantees no write or delete with
+/// `commit_version > checked_commit_version` can be evicted or tombstone-GC'd from `winner`.
+/// Therefore intervening fault-ins (`cv <= checked_commit_version`), evictions, and tombstone
+/// GCs of older entries are safely treated as unchanged.
 pub(crate) fn relation_key_unchanged<Domain, Codomain>(
     checked: &dyn crate::tx::RelationIndex<Domain, Codomain>,
     winner: &dyn crate::tx::RelationIndex<Domain, Codomain>,
     key: &Domain,
+    checked_commit_version: u64,
 ) -> bool
 where
     Domain: crate::tx::RelationDomain,
     Codomain: crate::tx::RelationCodomain,
 {
+    if checked.is_paged() && winner.is_paged() {
+        use crate::tx::IndexLookup;
+        return match (checked.lookup_state(key), winner.lookup_state(key)) {
+            (IndexLookup::NotLoaded, IndexLookup::NotLoaded) => true,
+            (IndexLookup::NotLoaded, IndexLookup::Present { commit_version, .. }) => {
+                commit_version <= checked_commit_version
+            }
+            (IndexLookup::Present { commit_version, .. }, IndexLookup::NotLoaded) => {
+                commit_version <= checked_commit_version
+            }
+            (
+                IndexLookup::Present {
+                    entry: checked_entry,
+                    commit_version: checked_cv,
+                },
+                IndexLookup::Present {
+                    entry: winner_entry,
+                    commit_version: winner_cv,
+                },
+            ) => {
+                winner_cv <= checked_commit_version
+                    && checked_cv == winner_cv
+                    && checked_entry.ts == winner_entry.ts
+            }
+            (
+                IndexLookup::Tombstone {
+                    ts: checked_ts,
+                    commit_version: checked_cv,
+                },
+                IndexLookup::Tombstone {
+                    ts: winner_ts,
+                    commit_version: winner_cv,
+                },
+            ) => {
+                winner_cv <= checked_commit_version
+                    && checked_cv == winner_cv
+                    && checked_ts == winner_ts
+            }
+            (IndexLookup::Tombstone { commit_version, .. }, IndexLookup::NotLoaded) => {
+                commit_version <= checked_commit_version
+            }
+            (IndexLookup::NotLoaded, IndexLookup::Tombstone { commit_version, .. }) => {
+                commit_version <= checked_commit_version
+            }
+            (IndexLookup::Present { .. }, IndexLookup::Tombstone { .. })
+            | (IndexLookup::Tombstone { .. }, IndexLookup::Present { .. }) => false,
+        };
+    }
+
     // Snapshot indexes are normally fully loaded. If that invariant is ever
     // relaxed, absence is not authoritative and exact rebase must fail safe.
     if !checked.is_provider_fully_loaded() || !winner.is_provider_fully_loaded() {
@@ -164,12 +223,13 @@ macro_rules! define_relations {
             /// This struct groups all relations together and provides convenience
             /// methods for operations that need to be performed across all relations.
             pub(crate) struct Relations {
-                $( $field: Relation<$domain, $codomain, define_relations!(@provider_type $provider, $domain, $codomain)>, )*
+                $( pub(crate) $field: Relation<$domain, $codomain, define_relations!(@provider_type $provider, $domain, $codomain)>, )*
             }
 
             /// What one transaction's relations borrow their indexes and sources from.
             pub(crate) struct TransactionRelations {
                 snapshot: std::sync::Arc<WorldStateSnapshot>,
+                snapshot_planes: std::sync::Arc<crate::engine::moor_db::SnapshotPlanes>,
                 relations: std::sync::Arc<Relations>,
                 caches: std::sync::Arc<crate::engine::moor_db::Caches>,
             }
@@ -184,7 +244,11 @@ macro_rules! define_relations {
 
             #[derive(Clone)]
             pub(crate) struct WorldStateSnapshot {
-                pub(crate) version: u64,
+                /// Strictly contiguous version incremented only on write commits.
+                pub(crate) commit_version: u64,
+                /// Monotonic generation incremented on every root replacement (writes, fault-ins,
+                /// evictions, tombstone GC, and provider-loaded flag updates).
+                pub(crate) root_generation: u64,
                 pub(crate) committed_ts: crate::tx::Timestamp,
                 pub(crate) caches: std::sync::Arc<crate::engine::moor_db::Caches>,
                 $( pub(crate) $field: std::sync::Arc<dyn crate::tx::RelationIndex<$domain, $codomain>>, )*
@@ -212,10 +276,21 @@ macro_rules! define_relations {
                     ws: Box<WorkingSets>,
                     enqueued_at: Instant,
                 ) -> Result<moor_common::model::CommitResult, moor_common::model::WorldStateError>;
-                /// Commit a read-only transaction, potentially updating caches.
-                fn commit_read_only(&self, snapshot_version: u64, caches: crate::engine::moor_db::Caches);
+                /// Commit a read-only transaction, potentially updating caches and faulted-in paged entries.
+                fn commit_read_only(
+                    &self,
+                    snapshot_version: u64,
+                    caches: Option<crate::engine::moor_db::Caches>,
+                    fault_ins: crate::engine::moor_db::PagedFaultIns,
+                );
                 /// Get the current database disk usage in bytes.
                 fn usage_bytes(&self) -> usize;
+                /// Acquire a point-in-time storage snapshot containing all writes through
+                /// `snapshot_version` for streaming scans over paged relations.
+                fn snapshot_for_tx(
+                    &self,
+                    snapshot_version: u64,
+                ) -> Result<Box<dyn crate::storage::EngineSnapshot>, moor_common::model::WorldStateError>;
             }
 
             // Instantiate these private methods inside the commit state module.
@@ -253,6 +328,7 @@ macro_rules! define_relations {
                         fn prepare_apply_all(
                             &mut self,
                             ws: &RelationWorkingSets,
+                            commit_version: u64,
                         ) -> crate::tx::CommitBloom {
                             let mut bloom = crate::tx::CommitBloom::new();
                             $(
@@ -264,7 +340,7 @@ macro_rules! define_relations {
                                     self.$field
                                         .as_mut()
                                         .expect("nonempty working set must have a checker")
-                                        .prepare_indexes(&ws.$field);
+                                        .prepare_indexes_versioned(&ws.$field, commit_version);
                                 }
                             )*
                             bloom
@@ -280,25 +356,26 @@ macro_rules! define_relations {
                             committed_ts: crate::tx::Timestamp,
                             combined_caches: crate::engine::moor_db::Caches,
                             mut bloom: crate::tx::CommitBloom,
+                            fault_ins: &crate::engine::moor_db::PagedFaultIns,
                         ) -> std::sync::Arc<WorldStateSnapshot> {
                             // Decide whether to accumulate or reset the bloom.
                             // Reset if the previous bloom covers more than 32 versions —
                             // beyond that, most bits are set and the filter is useless.
-                            // After reset, bloom_since_version advances to current_root.version,
+                            // After reset, bloom_since_version advances to current_root.commit_version,
                             // meaning only transactions newer than that can use the bloom skip.
                             const MAX_BLOOM_SPAN: u64 = 32;
                             let bloom_since_version = if let Some(ref prev_bloom) = current_root.commit_bloom {
-                                let span = current_root.version.saturating_sub(current_root.bloom_since_version);
+                                let span = current_root.commit_version.saturating_sub(current_root.bloom_since_version);
                                 if span < MAX_BLOOM_SPAN {
                                     bloom.merge(prev_bloom);
                                     current_root.bloom_since_version
                                 } else {
                                     // Reset: bloom covers only this commit
-                                    current_root.version
+                                    current_root.commit_version
                                 }
                             } else {
                                 // No previous bloom (initial snapshot). Start fresh.
-                                current_root.version
+                                current_root.commit_version
                             };
 
                             let caches = if combined_caches.has_changed() {
@@ -308,13 +385,17 @@ macro_rules! define_relations {
                             };
 
                             std::sync::Arc::new(WorldStateSnapshot {
-                                version: current_root.version + 1,
+                                commit_version: current_root.commit_version + 1,
+                                root_generation: current_root.root_generation + 1,
                                 committed_ts: current_root.committed_ts.max(committed_ts),
                                 caches,
-                                $( $field: self.$field.as_ref().map_or_else(
-                                    || current_root.$field.clone(),
-                                    |checker| checker.snapshot_index_or(&current_root.$field),
-                                ), )*
+                                $( $field: {
+                                    let idx = self.$field.as_ref().map_or_else(
+                                        || current_root.$field.clone(),
+                                        |checker| checker.snapshot_index_or(&current_root.$field),
+                                    );
+                                    define_relations!(@fold_fault_ins $field, idx, fault_ins)
+                                }, )*
                                 commit_bloom: Some(bloom),
                                 bloom_since_version,
                             })
@@ -335,7 +416,7 @@ macro_rules! define_relations {
                             if let Err(info) = ws.check_property_policies(winner) {
                                 return $crate::engine::relation_defs::RebaseCheck::ActualOverlap(info);
                             }
-                            let bloom_proves_disjoint = checked.version >= winner.bloom_since_version
+                            let bloom_proves_disjoint = checked.commit_version >= winner.bloom_since_version
                                 && winner.commit_bloom.as_ref().is_some_and(|winner_bloom| {
                                     true $(&& ws.$field.tuples_ref().keys().all(|key| {
                                         !winner_bloom.might_contain(key)
@@ -355,6 +436,7 @@ macro_rules! define_relations {
                                         &*checked.$field,
                                         &*winner.$field,
                                         key,
+                                        checked.commit_version,
                                     ) {
                                         return $crate::engine::relation_defs::RebaseCheck::ActualOverlap(
                                             $crate::tx::make_conflict_info(
@@ -374,7 +456,7 @@ macro_rules! define_relations {
                         }
 
                         /// Rebuild prepared indexes on top of a winner proven disjoint from the
-                        /// transaction's working set.
+                        /// transaction's working set (or a newer root from a non-write CAS race).
                         fn build_rebased_snapshot(
                             &self,
                             ws: &RelationWorkingSets,
@@ -382,11 +464,12 @@ macro_rules! define_relations {
                             committed_ts: crate::tx::Timestamp,
                             combined_caches: crate::engine::moor_db::Caches,
                             our_bloom: &crate::tx::CommitBloom,
+                            fault_ins: &crate::engine::moor_db::PagedFaultIns,
                         ) -> std::sync::Arc<WorldStateSnapshot> {
                             // Apply the same span guard as build_snapshot: if the winner's
                             // bloom has accumulated too many versions, reset instead of merging.
                             const MAX_BLOOM_SPAN: u64 = 32;
-                            let span = winner.version.saturating_sub(winner.bloom_since_version);
+                            let span = winner.commit_version.saturating_sub(winner.bloom_since_version);
                             let (merged_bloom, bloom_since_version) = if span < MAX_BLOOM_SPAN {
                                 let mut merged = our_bloom.clone();
                                 if let Some(ref winner_bloom) = winner.commit_bloom {
@@ -395,7 +478,7 @@ macro_rules! define_relations {
                                 (merged, winner.bloom_since_version)
                             } else {
                                 // Reset: bloom covers only our commit
-                                (our_bloom.clone(), winner.version)
+                                (our_bloom.clone(), winner.commit_version)
                             };
 
                             let caches = if combined_caches.has_changed() {
@@ -404,14 +487,23 @@ macro_rules! define_relations {
                                 winner.caches.clone()
                             };
 
+                            let next_commit_version = winner.commit_version + 1;
                             std::sync::Arc::new(WorldStateSnapshot {
-                                version: winner.version + 1,
+                                commit_version: next_commit_version,
+                                root_generation: winner.root_generation + 1,
                                 committed_ts: winner.committed_ts.max(committed_ts),
                                 caches,
-                                $( $field: self.$field.as_ref().map_or_else(
-                                    || winner.$field.clone(),
-                                    |checker| checker.rebased_snapshot_index(&winner.$field, &ws.$field),
-                                ), )*
+                                $( $field: {
+                                    let idx = self.$field.as_ref().map_or_else(
+                                        || winner.$field.clone(),
+                                        |checker| checker.rebased_snapshot_index_versioned(
+                                            &winner.$field,
+                                            &ws.$field,
+                                            next_commit_version,
+                                        ),
+                                    );
+                                    define_relations!(@fold_fault_ins $field, idx, fault_ins)
+                                }, )*
                                 commit_bloom: Some(merged_bloom),
                                 bloom_since_version,
                             })
@@ -468,21 +560,43 @@ macro_rules! define_relations {
                     committed_ts: crate::tx::Timestamp,
                     caches: std::sync::Arc<crate::engine::moor_db::Caches>,
                     db_path: &std::path::Path,
+                    lazy_load: bool,
+                    scan_lazy_timestamps: bool,
                 ) -> Result<WorldStateSnapshot, crate::DatabaseOpenError> {
                     let mut committed_ts = committed_ts;
                     $(
-                        let ([<$field _index>], max_timestamp) = self.$field
-                            .seeded_index_with_max_timestamp()
-                            .map_err(|e| crate::DatabaseOpenError::SeedRelation {
-                                path: db_path.to_path_buf(),
-                                relation: stringify!($field),
-                                detail: e.to_string(),
-                            })?;
+                        let ([<$field _index>], max_timestamp) = if lazy_load
+                            && matches!(
+                                DatabaseRelation::[<$field:camel>],
+                                DatabaseRelation::ObjectPropvalues | DatabaseRelation::ObjectVerbs
+                            ) {
+                            let max_ts = if scan_lazy_timestamps {
+                                self.$field
+                                    .max_timestamp_from_provider()
+                                    .map_err(|e| crate::DatabaseOpenError::SeedRelation {
+                                        path: db_path.to_path_buf(),
+                                        relation: stringify!($field),
+                                        detail: e.to_string(),
+                                    })?
+                            } else {
+                                crate::tx::Timestamp(0)
+                            };
+                            (self.$field.empty_lazy_index(), max_ts)
+                        } else {
+                            self.$field
+                                .seeded_index_with_max_timestamp()
+                                .map_err(|e| crate::DatabaseOpenError::SeedRelation {
+                                    path: db_path.to_path_buf(),
+                                    relation: stringify!($field),
+                                    detail: e.to_string(),
+                                })?
+                        };
                         committed_ts = committed_ts.max(max_timestamp);
                     )*
 
                     Ok(WorldStateSnapshot {
-                        version,
+                        commit_version: version,
+                        root_generation: 0,
                         committed_ts,
                         caches,
                         $( $field: std::sync::Arc::from([<$field _index>]), )*
@@ -494,20 +608,28 @@ macro_rules! define_relations {
                 fn snapshot_with_all_fully_loaded(
                     &self,
                     current_root: &std::sync::Arc<WorldStateSnapshot>,
+                    lazy_load: bool,
                 ) -> std::sync::Arc<WorldStateSnapshot> {
                     std::sync::Arc::new(WorldStateSnapshot {
-                        version: current_root.version,
+                        commit_version: current_root.commit_version,
+                        root_generation: current_root.root_generation + 1,
                         committed_ts: current_root.committed_ts,
                         caches: current_root.caches.clone(),
                         $(
-                            $field: {
+                            $field: if lazy_load
+                                && matches!(
+                                    DatabaseRelation::[<$field:camel>],
+                                    DatabaseRelation::ObjectPropvalues | DatabaseRelation::ObjectVerbs
+                                ) {
+                                current_root.$field.clone()
+                            } else {
                                 let mut index = current_root.$field.fork();
                                 index.set_provider_fully_loaded(true);
                                 std::sync::Arc::from(index)
                             },
                         )*
-                        commit_bloom: None,
-                        bloom_since_version: 0,
+                        commit_bloom: current_root.commit_bloom.clone(),
+                        bloom_since_version: current_root.bloom_since_version,
                     })
                 }
 
@@ -617,11 +739,15 @@ macro_rules! define_relations {
                     let crate::engine::moor_db::TxSeed {
                         tx,
                         snapshot,
+                        snapshot_planes,
                         sequences,
                         caches,
+                        recency,
+                        active_tx_guard,
                     } = seed;
                     let owner = std::sync::Arc::new(TransactionRelations {
                         snapshot,
+                        snapshot_planes,
                         relations: self.clone(),
                         caches,
                     });
@@ -633,6 +759,7 @@ macro_rules! define_relations {
                             &owner,
                             |owner| &owner.snapshot.$field,
                             |owner| owner.relations.$field.shared_source(),
+                            define_relations!(@live_root_lookup $field),
                         ), )*
                         sequences,
                         verb_resolution_cache: crate::engine::moor_db::LazyCacheFork::new(
@@ -651,6 +778,9 @@ macro_rules! define_relations {
                         inherited_policy_reads: std::collections::HashSet::new(),
                         owner_change_reads: std::collections::HashSet::new(),
                         verb_program_revision: 0,
+                        recency,
+                        last_touched_obj: std::cell::Cell::new(None),
+                        active_tx_guard,
                     }
                 }
             }
@@ -671,6 +801,11 @@ macro_rules! define_relations {
                 pub(crate) has_mutations: bool,
                 /// Bloom filter of all keys written in this transaction.
                 pub(crate) tx_bloom: crate::tx::CommitBloom,
+                /// Unmutated paged entries faulted in from disk during this transaction.
+                pub(crate) fault_ins: crate::engine::moor_db::PagedFaultIns,
+                /// Keeps this transaction's `commit_version` pinned in `ActiveTxRegistry`
+                /// until commit publication or abort finishes.
+                pub(crate) active_tx_guard: crate::engine::moor_db::ActiveTxGuard,
             }
 
             impl WorkingSets {
@@ -681,25 +816,30 @@ macro_rules! define_relations {
                     0 $( + self.$field.len() )*
                 }
 
-                /// Extract relation working sets from caches.
-                ///
-                /// Separates the relation working sets from the resolution caches,
-                /// returning them as separate values to handle ownership properly
-                /// during the commit process.
-                ///
-                /// # Returns
-                /// A tuple containing:
-                /// - `RelationWorkingSets`: Working sets for all relations
-                /// - `VerbResolutionCache`: Verb resolution cache
-                /// - `PropResolutionCache`: Property resolution cache
-                /// - `AncestryCache`: Ancestry cache
-                fn extract_relation_working_sets(self) -> (RelationWorkingSets, VerbResolutionCache, PropResolutionCache, AncestryCache) {
+                /// Extract relation working sets from caches, fault-ins, and the active-tx guard.
+                fn extract_relation_working_sets(
+                    self,
+                ) -> (
+                    RelationWorkingSets,
+                    VerbResolutionCache,
+                    PropResolutionCache,
+                    AncestryCache,
+                    crate::engine::moor_db::PagedFaultIns,
+                    crate::engine::moor_db::ActiveTxGuard,
+                ) {
                     let ws = RelationWorkingSets {
                         owner_change_reads: self.owner_change_reads,
                         inherited_policy_reads: self.inherited_policy_reads,
                         $( $field: self.$field, )*
                     };
-                    (ws, self.verb_resolution_cache, self.prop_resolution_cache, self.ancestry_cache)
+                    (
+                        ws,
+                        self.verb_resolution_cache,
+                        self.prop_resolution_cache,
+                        self.ancestry_cache,
+                        self.fault_ins,
+                        self.active_tx_guard,
+                    )
                 }
             }
 
@@ -739,6 +879,12 @@ macro_rules! define_relations {
                 pub(crate) ancestry_cache: crate::engine::moor_db::LazyCacheFork<AncestryCache>,
                 /// Per-transaction memo state for property permission lookups.
                 pub(crate) prop_perm_memo: crate::engine::ws_transaction::PropertyPermMemo,
+                /// Per-object recency table for paged eviction.
+                pub(crate) recency: std::sync::Arc<crate::engine::moor_db::RecencyTable>,
+                /// 1-entry deduplicator avoiding repeated recency table lookups on the same object.
+                pub(crate) last_touched_obj: std::cell::Cell<Option<moor_var::Obj>>,
+                /// RAII guard pinning this transaction's snapshot version in `ActiveTxRegistry`.
+                pub(crate) active_tx_guard: crate::engine::moor_db::ActiveTxGuard,
             }
 
             /// A mutation view cannot perform cached resolution while its caches are borrowed.
@@ -780,8 +926,9 @@ macro_rules! define_relations {
                 /// Returns an error if any relation transaction fails to produce a working set.
                 pub(crate) fn into_working_sets(self) -> Result<Box<WorkingSets>, moor_common::model::WorldStateError> {
                     let has_mutations = self.has_mutations();
+                    let mut fault_ins = crate::engine::moor_db::PagedFaultIns::default();
                     $(
-                        let $field = self.$field.working_set()?;
+                        let $field = define_relations!(@into_working_set $field, self.$field, fault_ins)?;
                     )*
 
                     // Build bloom filter from all written keys across all relations.
@@ -802,6 +949,8 @@ macro_rules! define_relations {
                         ancestry_cache: self.ancestry_cache.into_inner(),
                         has_mutations,
                         tx_bloom,
+                        fault_ins,
+                        active_tx_guard: self.active_tx_guard,
                     });
 
                     Ok(ws)
@@ -835,7 +984,74 @@ macro_rules! define_relations {
     };
     (@can_clobber $field:ident, $ws:ident, $key:ident) => { false };
 
-    // Helper rule to create a relation based on arrow type
+    // Fold faulted-in paged entries into candidate snapshots (no-op for eager relations).
+    (@fold_fault_ins object_propvalues, $idx:ident, $fault_ins:ident) => {
+        crate::engine::moor_db::fold_fault_ins_into_index($idx, &$fault_ins.object_propvalues)
+    };
+    (@fold_fault_ins object_verbs, $idx:ident, $fault_ins:ident) => {
+        crate::engine::moor_db::fold_fault_ins_into_index($idx, &$fault_ins.object_verbs)
+    };
+    (@fold_fault_ins $field:ident, $idx:ident, $fault_ins:ident) => {
+        $idx
+    };
+
+    // Collect faulted-in entries when converting paged relation transactions into WorkingSets.
+    (@into_working_set object_propvalues, $rel_tx:expr, $fault_ins:ident) => {{
+        $rel_tx.working_set_with_fault_ins().map(|(ws, fi)| {
+            $fault_ins.object_propvalues = fi;
+            ws
+        })
+    }};
+    (@into_working_set object_verbs, $rel_tx:expr, $fault_ins:ident) => {{
+        $rel_tx.working_set_with_fault_ins().map(|(ws, fi)| {
+            $fault_ins.object_verbs = fi;
+            ws
+        })
+    }};
+    (@into_working_set $field:ident, $rel_tx:expr, $fault_ins:ident) => {
+        $rel_tx.working_set()
+    };
+
+    // Live-root lookup callback for sound disk-then-check on paged relations.
+    (@live_root_lookup object_propvalues) => {
+        Some(|owner: &TransactionRelations, domain: &crate::model::PropertyKey| {
+            let root = owner.snapshot_planes.load_root();
+            match root.object_propvalues.lookup_state(domain) {
+                crate::tx::IndexLookup::Present { commit_version, .. }
+                | crate::tx::IndexLookup::Tombstone { commit_version, .. } => Some(commit_version),
+                crate::tx::IndexLookup::NotLoaded => None,
+            }
+        })
+    };
+    (@live_root_lookup object_verbs) => {
+        Some(|owner: &TransactionRelations, domain: &crate::model::VerbKey| {
+            let root = owner.snapshot_planes.load_root();
+            match root.object_verbs.lookup_state(domain) {
+                crate::tx::IndexLookup::Present { commit_version, .. }
+                | crate::tx::IndexLookup::Tombstone { commit_version, .. } => Some(commit_version),
+                crate::tx::IndexLookup::NotLoaded => None,
+            }
+        })
+    };
+    (@live_root_lookup $field:ident) => {
+        None
+    };
+
+    // Helper rule to create a relation based on arrow type (paged for object_propvalues & object_verbs).
+    (@create_relation =>, object_propvalues, $provider:ident) => {
+        Relation::new_paged(
+            Symbol::mk("object_propvalues"),
+            Arc::new($provider),
+            crate::engine::moor_db::propvalue_approx_bytes,
+        )
+    };
+    (@create_relation =>, object_verbs, $provider:ident) => {
+        Relation::new_paged(
+            Symbol::mk("object_verbs"),
+            Arc::new($provider),
+            crate::engine::moor_db::verb_program_approx_bytes,
+        )
+    };
     (@create_relation =>, $field:ident, $provider:ident) => {
         Relation::new(Symbol::mk(stringify!($field)), Arc::new($provider))
     };

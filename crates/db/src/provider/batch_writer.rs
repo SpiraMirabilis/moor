@@ -47,7 +47,7 @@ use crate::{
     provider::property_value_store::{
         PROPERTY_RECORD_KEY_BYTES, PreparedPropertyValueMutation, PreparedPropertyValueOp,
         PropertyValueChain, PropertyValueChainLimits, encode_full_record,
-        encode_list_append_record, encode_property_value_record_key,
+        encode_list_append_record, encode_property_value_record_key, load_property_value_chain,
         property_value_record_payload_bytes,
     },
     storage::{EngineSnapshot, StorageEngine, TableId},
@@ -178,19 +178,6 @@ enum EncodedPropertyValueMutation {
     Delete,
 }
 
-enum PropertyValueChainChange {
-    Reset {
-        property: PropertyKey,
-        full_version: u64,
-    },
-    Append {
-        property: PropertyKey,
-        record_version: u64,
-        payload_bytes: usize,
-    },
-    Delete(PropertyKey),
-}
-
 struct EncodingStats {
     elapsed: Duration,
     encoded_bytes: usize,
@@ -315,6 +302,10 @@ const WRITER_QUEUE_CAPACITY: usize = 64;
 const MAX_GROUP_COMMIT_BATCHES: usize = WRITER_QUEUE_CAPACITY;
 const MAX_GROUP_COMMIT_OPS: usize = 8192;
 const MAX_ENCODER_THREADS: usize = 8;
+/// Upper bound on cached per-property append-chain states in `BatchWriter`.
+/// On a cache miss, `load_property_value_chain` reconstructs the chain from that property's
+/// prefix range in the storage engine.
+const MAX_PROPERTY_VALUE_CHAIN_CACHE: usize = 65_536;
 
 #[derive(Clone, Copy, Debug)]
 struct CommitAdmissionPolicy {
@@ -565,9 +556,10 @@ struct WriterState {
     barrier_waiters: Vec<(u64, oneshot::Sender<Result<(), String>>)>,
     snapshot_waiters: Vec<(u64, SnapshotReply)>,
     next_version: u64,
-    property_value_chains: AHashMap<PropertyKey, PropertyValueChain>,
+    /// Lazy cache of per-property append-chain states (`Some(chain)` = live, `None` = known absent,
+    /// missing key = uncached, loaded on demand from storage).
+    property_value_chains: AHashMap<PropertyKey, Option<PropertyValueChain>>,
     property_value_limits: PropertyValueChainLimits,
-    next_property_value_record_version: u64,
 }
 
 struct WriterInit {
@@ -581,11 +573,11 @@ impl WriterState {
         property_value_chains: AHashMap<PropertyKey, PropertyValueChain>,
         property_value_limits: PropertyValueChainLimits,
     ) -> Self {
-        let next_property_value_record_version = property_value_chains
-            .values()
-            .flat_map(PropertyValueChain::record_versions)
-            .max()
-            .map_or(1, |version| version.saturating_add(1));
+        let property_value_chains = property_value_chains
+            .into_iter()
+            .take(MAX_PROPERTY_VALUE_CHAIN_CACHE)
+            .map(|(property, chain)| (property, Some(chain)))
+            .collect();
         Self {
             waiting_batches: BTreeMap::new(),
             barrier_waiters: Vec::new(),
@@ -593,7 +585,6 @@ impl WriterState {
             next_version: 1,
             property_value_chains,
             property_value_limits,
-            next_property_value_record_version,
         }
     }
 
@@ -1159,6 +1150,10 @@ impl BatchWriter {
 
     pub fn completed_version(&self) -> u64 {
         self.completed_version.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn completed_version_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.completed_version)
     }
 
     /// Wait until the storage engine has accepted every transaction through `through_version`.
