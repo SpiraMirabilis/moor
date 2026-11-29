@@ -46,7 +46,7 @@ pub use cache::{ANCESTRY_CACHE_STATS, PROP_CACHE_STATS, VERB_CACHE_STATS};
 pub use cache::{
     ancestry_cache::AncestryCache, prop_cache::PropResolutionCache, verb_cache::VerbResolutionCache,
 };
-pub use config::{DatabaseConfig, TableConfig};
+pub use config::{DatabaseConfig, SqliteConfig, TableConfig};
 pub use model::{
     AnonymousObjectMetadata, BytesHolder, EntityMetadataKey, PropertyKey, StringHolder,
     SystemTimeHolder, UUIDHolder, VerbKey,
@@ -245,9 +245,9 @@ impl WorldStateSource for TxDB {
     }
 
     fn checkpoint(&self) -> Result<(), WorldStateError> {
-        // TODO: noop for now... but this should probably do a sync of sequences to disk and make
-        //   sure all data is durable.
-        Ok(())
+        self.storage
+            .checkpoint()
+            .map_err(WorldStateError::DatabaseError)
     }
 }
 

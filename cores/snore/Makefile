@@ -161,7 +161,7 @@ measure: gen.testsrc
 # config-directory defaults cannot leak state into the user's home.
 run: gen.objdir
 	@mkdir -p $(RUN_ABS)/data $(RUN_ABS)/config
-	@if [ ! -d $(RUN_ABS)/data/world.db ]; then \
+	@if [ ! -e $(RUN_ABS)/data/world.db ]; then \
 		echo "Importing gen.objdir into $(RUN_ABS)/data/world.db"; \
 		$(DAEMON) $(RUN_ABS)/data --db world.db --import gen.objdir --import-format objdef \
 			--generate-keypair \

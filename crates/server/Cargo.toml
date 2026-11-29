@@ -12,10 +12,11 @@ rust-version.workspace = true
 description = "Single-process server binary for the MooR virtual machine."
 
 [features]
-default = ["mysql", "sqlite", "engine-fjall"]
+default = ["mysql", "sqlite", "engine-fjall", "engine-sqlite"]
 mysql = ["moor-kernel/mysql", "moor-daemon/mysql"]
 sqlite = ["moor-kernel/sqlite", "moor-daemon/sqlite"]
 engine-fjall = ["moor-db/engine-fjall", "moor-daemon/engine-fjall"]
+engine-sqlite = ["moor-db/engine-sqlite", "moor-daemon/engine-sqlite"]
 
 [package.metadata.deb]
 name = "moor"

@@ -709,36 +709,46 @@ pub fn run(runtime_config: DaemonRuntimeConfig, runtime: DaemonRuntime) -> Resul
                 if !committed {
                     return Ok(());
                 }
-                info!("Waiting for imported world state to be committed into Fjall");
+                info!("Waiting for imported world state to be committed into storage");
                 database.wait_for_persistence().map_err(|error| {
-                    eyre!("Failed to commit imported world state into Fjall: {error}")
+                    eyre!("Failed to commit imported world state into storage: {error}")
                 })?;
-                info!("Imported world state committed into Fjall");
+                info!("Imported world state committed into storage");
                 Ok(())
             });
 
             if let Err(import_error) = import_result {
                 error!("Import failed: {}", import_error);
 
-                // Delete only the database file/directory if the import fails since it was freshly created.
-                // We don't want to delete the entire data directory as it may contain other databases
-                // (connections, tasks, event logs) and system data (keys, enrollment tokens).
-                let cleanup_result = if paths.db_path.is_dir() {
-                    fs::remove_dir_all(&paths.db_path)
-                } else {
-                    fs::remove_file(&paths.db_path)
-                };
+                // Release all database handles (and sidecar locks/WAL handles) before removing
+                // the freshly created storage files/directories. We delete only the paths owned
+                // by the main database engine so other databases (connections, tasks, event logs)
+                // and keys in the data directory are preserved.
+                let storage_paths = database.storage_paths();
+                drop(database);
 
-                if let Err(e) = cleanup_result {
-                    panic!(
-                        "Failed to remove database {:?} after import failure: {}",
-                        paths.db_path, e
-                    );
-                } else {
-                    info!(
-                        "Removed failed database {:?} after import failure",
-                        paths.db_path
-                    );
+                for path in &storage_paths {
+                    let cleanup_result = if path.is_dir() {
+                        fs::remove_dir_all(path)
+                    } else {
+                        fs::remove_file(path)
+                    };
+
+                    match cleanup_result {
+                        Ok(()) => {
+                            info!(
+                                "Removed failed database path {:?} after import failure",
+                                path
+                            );
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            panic!(
+                                "Failed to remove database path {:?} after import failure: {}",
+                                path, e
+                            );
+                        }
+                    }
                 }
 
                 return Err(import_error);

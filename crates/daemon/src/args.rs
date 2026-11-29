@@ -16,7 +16,7 @@ use clap::builder::ValueHint;
 use clap_derive::{Parser, ValueEnum};
 use moor_common::threading::TaskPoolPinningMode;
 use moor_common::util::config_path;
-use moor_db::DatabaseConfig;
+use moor_db::{DatabaseConfig, EngineKind};
 use moor_kernel::config::{Config, ImportExportConfig, ImportFormat, RuntimeConfig};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
@@ -469,6 +469,21 @@ impl RuntimeArgs {
         Ok(())
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+pub enum DbEngineArg {
+    Fjall,
+    Sqlite,
+}
+
+impl From<DbEngineArg> for EngineKind {
+    fn from(value: DbEngineArg) -> Self {
+        match value {
+            DbEngineArg::Fjall => EngineKind::Fjall,
+            DbEngineArg::Sqlite => EngineKind::Sqlite,
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Parser, Debug, Serialize, Deserialize)]
 pub struct DatabaseArgs {
@@ -480,11 +495,25 @@ pub struct DatabaseArgs {
         default_value = "world.db"
     )]
     pub db: PathBuf,
+
+    #[arg(
+        long,
+        value_enum,
+        value_name = "engine",
+        help = "Storage engine to use for new databases (existing databases are auto-detected)"
+    )]
+    pub db_engine: Option<DbEngineArg>,
 }
 
 impl DatabaseArgs {
-    pub(crate) fn merge_config(&self, _db_config: &mut DatabaseConfig) -> Result<(), eyre::Report> {
-        // Noop for now
+    pub(crate) fn has_config_overrides(&self) -> bool {
+        self.db_engine.is_some()
+    }
+
+    pub(crate) fn merge_config(&self, db_config: &mut DatabaseConfig) -> Result<(), eyre::Report> {
+        if let Some(engine) = self.db_engine {
+            db_config.engine = Some(engine.into());
+        }
         Ok(())
     }
 }
@@ -507,7 +536,10 @@ impl Args {
         features.normalize_deprecated_flags();
         config.features = Arc::new(features);
 
-        if let Some(database_config) = config.database.as_mut() {
+        if self.db_args.has_config_overrides() {
+            let database_config = config.database.get_or_insert_with(DatabaseConfig::default);
+            self.db_args.merge_config(database_config)?;
+        } else if let Some(database_config) = config.database.as_mut() {
             self.db_args.merge_config(database_config)?;
         }
 

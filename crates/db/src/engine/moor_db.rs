@@ -359,7 +359,37 @@ impl MoorDB {
             .start_transaction(self.clone(), self.acquire_tx_seed())
     }
 
-    /// Stop background workers and drain queued persistence work.
+    /// Flush any dirty sequence counters directly to the storage engine.
+    fn flush_dirty_sequences(&self) -> Result<(), String> {
+        let dirty = self.sequences.claim_dirty();
+        if dirty == 0 {
+            return Ok(());
+        }
+        let mut ops = Vec::new();
+        for i in 0_usize..SEQUENCE_COUNT {
+            if dirty & (1_u16 << i) == 0 {
+                continue;
+            }
+            ops.push(storage::WriteOp::Put {
+                table: self.sequences_table,
+                key: byteview::ByteView::from(i.to_le_bytes().as_slice()),
+                value: byteview::ByteView::from(self.sequences.load(i).to_le_bytes().as_slice()),
+            });
+        }
+        self.engine
+            .commit(&mut ops.into_iter())
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Wait for pending writes, flush dirty sequence counters, and sync to stable storage.
+    pub fn checkpoint(&self) -> Result<(), String> {
+        self.wait_for_persistence()?;
+        self.flush_dirty_sequences()?;
+        self.engine.sync().map_err(|error| error.to_string())
+    }
+
+    /// Stop background workers, drain queued persistence work, flush dirty sequences, and sync.
     pub fn stop(&self) -> Result<(), String> {
         let published_version = self.snapshot_planes.load_root().version;
 
@@ -382,8 +412,11 @@ impl MoorDB {
             info!("All writes completed up to version {}", final_completed);
         }
 
+        let seq_result = self.flush_dirty_sequences();
+        let sync_result = self.engine.sync().map_err(|error| error.to_string());
+
         self.relations.stop_all();
-        stop_result
+        stop_result.and(seq_result).and(sync_result)
     }
 
     /// Open (or initialize) a database and return `(db, fresh)`.
@@ -399,10 +432,11 @@ impl MoorDB {
         } else {
             None
         };
-        let path = path.unwrap_or_else(|| tmpdir.as_ref().unwrap().path());
+        let ephemeral_path = tmpdir.as_ref().map(|d| d.path().join("world.db"));
+        let path = path.unwrap_or_else(|| ephemeral_path.as_deref().unwrap());
         let path_buf = path.to_path_buf();
 
-        let engine = storage::open_engine(path, config.engine)?;
+        let engine = storage::open_engine(path, &config)?;
 
         let sequences_table = format::check_format(engine.as_ref(), path).map_err(|detail| {
             DatabaseOpenError::Format {
@@ -608,8 +642,9 @@ mod tests {
     #[test]
     fn reopen_recovers_tuple_timestamps_before_starting_new_transactions() {
         let tempdir = tempfile::tempdir().unwrap();
-        let path = tempdir.path();
-        let db = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let path_buf = tempdir.path().join("world.db");
+        let path = path_buf.as_path();
+        let db = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
 
@@ -629,7 +664,7 @@ mod tests {
         db.stop().unwrap();
         drop(db);
 
-        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
         let root = reopened.snapshot_planes.load_root();
@@ -643,8 +678,9 @@ mod tests {
     #[test]
     fn property_append_chain_survives_snapshot_export_and_reopen() {
         let tempdir = tempfile::tempdir().unwrap();
-        let path = tempdir.path();
-        let db = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let path_buf = tempdir.path().join("world.db");
+        let path = path_buf.as_path();
+        let db = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
 
@@ -717,7 +753,7 @@ mod tests {
         db.stop().unwrap();
         drop(db);
 
-        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
         let root = reopened.snapshot_planes.load_root();
@@ -770,8 +806,9 @@ mod tests {
     #[test]
     fn property_list_preserves_case_edit_followed_by_append_after_reopen() {
         let tempdir = tempfile::tempdir().unwrap();
-        let path = tempdir.path();
-        let db = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let path_buf = tempdir.path().join("world.db");
+        let path = path_buf.as_path();
+        let db = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
 
@@ -805,7 +842,7 @@ mod tests {
         db.stop().unwrap();
         drop(db);
 
-        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
         let tx = reopened.start_transaction();
@@ -819,8 +856,9 @@ mod tests {
     #[test]
     fn property_adjacent_edits_with_an_append_survive_reopen() {
         let tempdir = tempfile::tempdir().unwrap();
-        let path = tempdir.path();
-        let db = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let path_buf = tempdir.path().join("world.db");
+        let path = path_buf.as_path();
+        let db = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
 
@@ -879,7 +917,7 @@ mod tests {
         db.stop().unwrap();
         drop(db);
 
-        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
         let tx = reopened.start_transaction();
@@ -895,8 +933,9 @@ mod tests {
     #[test]
     fn property_overlapping_slice_append_keeps_the_shorter_slices_items() {
         let tempdir = tempfile::tempdir().unwrap();
-        let path = tempdir.path();
-        let db = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let path_buf = tempdir.path().join("world.db");
+        let path = path_buf.as_path();
+        let db = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
 
@@ -953,7 +992,7 @@ mod tests {
         db.stop().unwrap();
         drop(db);
 
-        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
         let tx = reopened.start_transaction();
@@ -969,8 +1008,9 @@ mod tests {
     #[test]
     fn property_front_drop_and_edit_survives_snapshot_export_and_reopen() {
         let tempdir = tempfile::tempdir().unwrap();
-        let path = tempdir.path();
-        let db = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let path_buf = tempdir.path().join("world.db");
+        let path = path_buf.as_path();
+        let db = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
 
@@ -1044,7 +1084,7 @@ mod tests {
         db.stop().unwrap();
         drop(db);
 
-        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
         let tx = reopened.start_transaction();
@@ -1059,8 +1099,9 @@ mod tests {
     #[test]
     fn property_value_provider_reads_match_the_seeded_index() {
         let tempdir = tempfile::tempdir().unwrap();
-        let path = tempdir.path();
-        let db = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let path_buf = tempdir.path().join("world.db");
+        let path = path_buf.as_path();
+        let db = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
 
@@ -1117,7 +1158,7 @@ mod tests {
         db.stop().unwrap();
         drop(db);
 
-        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let reopened = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
         assert!(
@@ -1152,8 +1193,9 @@ mod tests {
     #[test]
     fn reopen_rejects_a_corrupt_property_value_chain() {
         let tempdir = tempfile::tempdir().unwrap();
-        let path = tempdir.path();
-        let db = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let path_buf = tempdir.path().join("world.db");
+        let path = path_buf.as_path();
+        let db = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
 
@@ -1174,7 +1216,7 @@ mod tests {
         db.stop().unwrap();
         drop(db);
 
-        let engine = open_engine(path, None).unwrap();
+        let engine = open_engine(path, &DatabaseConfig::for_test()).unwrap();
         let values = engine
             .open_table("object_propvalues", &TableConfig::default())
             .unwrap();
@@ -1194,7 +1236,7 @@ mod tests {
         engine.sync().unwrap();
         drop(engine);
 
-        let Err(error) = MoorDB::try_open(Some(path), DatabaseConfig::default()) else {
+        let Err(error) = MoorDB::try_open(Some(path), DatabaseConfig::for_test()) else {
             panic!("database with a corrupt property-value chain was accepted");
         };
         assert!(matches!(
@@ -1209,14 +1251,15 @@ mod tests {
     #[test]
     fn reopen_rejects_a_missing_database_format_marker() {
         let tempdir = tempfile::tempdir().unwrap();
-        let path = tempdir.path();
-        let db = MoorDB::try_open(Some(path), DatabaseConfig::default())
+        let path_buf = tempdir.path().join("world.db");
+        let path = path_buf.as_path();
+        let db = MoorDB::try_open(Some(path), DatabaseConfig::for_test())
             .unwrap()
             .0;
         db.stop().unwrap();
         drop(db);
 
-        let engine = open_engine(path, None).unwrap();
+        let engine = open_engine(path, &DatabaseConfig::for_test()).unwrap();
         let sequences = engine
             .open_table("sequences", &TableConfig::default())
             .unwrap();
@@ -1229,7 +1272,7 @@ mod tests {
         engine.sync().unwrap();
         drop(engine);
 
-        let Err(error) = MoorDB::try_open(Some(path), DatabaseConfig::default()) else {
+        let Err(error) = MoorDB::try_open(Some(path), DatabaseConfig::for_test()) else {
             panic!("database without a format marker was accepted");
         };
         assert!(matches!(error, DatabaseOpenError::Format { .. }));
@@ -1237,7 +1280,9 @@ mod tests {
 
     #[test]
     fn relation_compaction_only_rotates_selected_relation() {
-        let db = MoorDB::try_open(None, DatabaseConfig::default()).unwrap().0;
+        let config = DatabaseConfig::for_test();
+        let is_sqlite = config.engine == Some(crate::EngineKind::Sqlite);
+        let db = MoorDB::try_open(None, config).unwrap().0;
         let mut tx = db.start_transaction();
         let object = tx
             .create_object(
@@ -1257,33 +1302,51 @@ mod tests {
         assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
         db.wait_for_persistence().unwrap();
 
-        let results = db
-            .compact_relations(&[DatabaseRelation::ObjectPropvalues])
-            .unwrap();
-
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].relation, DatabaseRelation::ObjectPropvalues);
-        assert_eq!(results[0].error, None);
+        let outcome = db.compact_relations(&[DatabaseRelation::ObjectPropvalues]);
+        if is_sqlite {
+            assert!(
+                outcome
+                    .unwrap_err()
+                    .contains("does not support relation compaction")
+            );
+        } else {
+            let results = outcome.unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].relation, DatabaseRelation::ObjectPropvalues);
+            assert_eq!(results[0].error, None);
+        }
     }
 
     #[test]
     fn relation_compaction_returns_one_ordered_result_per_selection() {
-        let db = MoorDB::try_open(None, DatabaseConfig::default()).unwrap().0;
+        let config = DatabaseConfig::for_test();
+        let is_sqlite = config.engine == Some(crate::EngineKind::Sqlite);
+        let db = MoorDB::try_open(None, config).unwrap().0;
         let selected = [
             DatabaseRelation::ObjectPropvalues,
             DatabaseRelation::ObjectPropflags,
         ];
 
-        let results = db.compact_relations(&selected).unwrap();
-
-        assert_eq!(results.len(), selected.len());
-        assert_eq!(results[0].relation, selected[0]);
-        assert_eq!(results[1].relation, selected[1]);
+        let outcome = db.compact_relations(&selected);
+        if is_sqlite {
+            assert!(
+                outcome
+                    .unwrap_err()
+                    .contains("does not support relation compaction")
+            );
+        } else {
+            let results = outcome.unwrap();
+            assert_eq!(results.len(), selected.len());
+            assert_eq!(results[0].relation, selected[0]);
+            assert_eq!(results[1].relation, selected[1]);
+        }
     }
 
     #[test]
     fn commit_admission_timeout_does_not_publish_transaction() {
-        let db = MoorDB::try_open(None, DatabaseConfig::default()).unwrap().0;
+        let db = MoorDB::try_open(None, DatabaseConfig::for_test())
+            .unwrap()
+            .0;
         db.set_commit_queue_policy(Duration::ZERO, Duration::from_millis(10));
         let admission = db.batch_writer.hold_all_admission();
         let root_version = db.snapshot_planes.load_root().version;

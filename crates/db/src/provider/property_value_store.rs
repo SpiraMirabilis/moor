@@ -673,7 +673,9 @@ mod tests {
         crate::storage::TableId,
     ) {
         let directory = tempfile::tempdir().unwrap();
-        let engine = crate::storage::open_engine(directory.path(), None).unwrap();
+        let path = directory.path().join("values.db");
+        let engine =
+            crate::storage::open_engine(&path, &crate::DatabaseConfig::for_test()).unwrap();
         let table = engine
             .open_table("values", &crate::TableConfig::default())
             .unwrap();

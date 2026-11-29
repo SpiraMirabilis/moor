@@ -97,11 +97,11 @@ pub(crate) fn check_format(engine: &dyn StorageEngine, db_path: &Path) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::open_engine;
+    use crate::{DatabaseConfig, storage::open_engine};
     use tempfile::TempDir;
 
     fn read_version(path: &Path) -> String {
-        let engine = open_engine(path, None).unwrap();
+        let engine = open_engine(path, &DatabaseConfig::for_test()).unwrap();
         let sequences = engine
             .open_table("sequences", &TableConfig::default())
             .unwrap();
@@ -116,7 +116,7 @@ mod tests {
     }
 
     fn write_version(path: &Path, version: &[u8]) {
-        let engine = open_engine(path, None).unwrap();
+        let engine = open_engine(path, &DatabaseConfig::for_test()).unwrap();
         let sequences = engine
             .open_table("sequences", &TableConfig::default())
             .unwrap();
@@ -133,18 +133,19 @@ mod tests {
     #[test]
     fn fresh_database_gets_current_format_marker() {
         let tmpdir = TempDir::new().unwrap();
+        let path = tmpdir.path().join("world.db");
         {
-            let engine = open_engine(tmpdir.path(), None).unwrap();
-            check_format(engine.as_ref(), tmpdir.path()).unwrap();
+            let engine = open_engine(&path, &DatabaseConfig::for_test()).unwrap();
+            check_format(engine.as_ref(), &path).unwrap();
             engine.sync().unwrap();
         }
-        assert_eq!(read_version(tmpdir.path()), "3.0.0");
+        assert_eq!(read_version(&path), "3.0.0");
 
         {
-            let engine = open_engine(tmpdir.path(), None).unwrap();
-            check_format(engine.as_ref(), tmpdir.path()).unwrap();
+            let engine = open_engine(&path, &DatabaseConfig::for_test()).unwrap();
+            check_format(engine.as_ref(), &path).unwrap();
         }
-        assert_eq!(read_version(tmpdir.path()), "3.0.0");
+        assert_eq!(read_version(&path), "3.0.0");
     }
 
     #[test]
@@ -154,7 +155,7 @@ mod tests {
         assert!(!path.exists());
 
         {
-            let engine = open_engine(&path, None).unwrap();
+            let engine = open_engine(&path, &DatabaseConfig::for_test()).unwrap();
             check_format(engine.as_ref(), &path).unwrap();
             engine.sync().unwrap();
         }
@@ -164,48 +165,51 @@ mod tests {
     #[test]
     fn incompatible_format_requires_export_and_import() {
         let tmpdir = TempDir::new().unwrap();
+        let path = tmpdir.path().join("world.db");
         {
-            let engine = open_engine(tmpdir.path(), None).unwrap();
-            check_format(engine.as_ref(), tmpdir.path()).unwrap();
+            let engine = open_engine(&path, &DatabaseConfig::for_test()).unwrap();
+            check_format(engine.as_ref(), &path).unwrap();
             engine.sync().unwrap();
         }
-        write_version(tmpdir.path(), b"2.0.0");
+        write_version(&path, b"2.0.0");
 
-        let engine = open_engine(tmpdir.path(), None).unwrap();
-        let error = check_format(engine.as_ref(), tmpdir.path()).unwrap_err();
+        let engine = open_engine(&path, &DatabaseConfig::for_test()).unwrap();
+        let error = check_format(engine.as_ref(), &path).unwrap_err();
         drop(engine);
         assert!(error.contains("export it with a compatible mooR version"));
-        assert_eq!(read_version(tmpdir.path()), "2.0.0");
+        assert_eq!(read_version(&path), "2.0.0");
     }
 
     #[test]
     fn malformed_format_marker_is_rejected() {
         let tmpdir = TempDir::new().unwrap();
+        let path = tmpdir.path().join("world.db");
         {
-            let engine = open_engine(tmpdir.path(), None).unwrap();
-            check_format(engine.as_ref(), tmpdir.path()).unwrap();
+            let engine = open_engine(&path, &DatabaseConfig::for_test()).unwrap();
+            check_format(engine.as_ref(), &path).unwrap();
             engine.sync().unwrap();
         }
-        write_version(tmpdir.path(), b"release-2.0.0");
+        write_version(&path, b"release-2.0.0");
 
-        let engine = open_engine(tmpdir.path(), None).unwrap();
-        let error = check_format(engine.as_ref(), tmpdir.path()).unwrap_err();
+        let engine = open_engine(&path, &DatabaseConfig::for_test()).unwrap();
+        let error = check_format(engine.as_ref(), &path).unwrap_err();
         assert!(error.contains("is not a semantic version"));
     }
 
     #[test]
     fn unversioned_existing_database_is_not_relabeled() {
         let tmpdir = TempDir::new().unwrap();
+        let path = tmpdir.path().join("world.db");
         {
-            let engine = open_engine(tmpdir.path(), None).unwrap();
+            let engine = open_engine(&path, &DatabaseConfig::for_test()).unwrap();
             engine
                 .open_table("object_location", &TableConfig::default())
                 .unwrap();
             engine.sync().unwrap();
         }
 
-        let engine = open_engine(tmpdir.path(), None).unwrap();
-        let error = check_format(engine.as_ref(), tmpdir.path()).unwrap_err();
+        let engine = open_engine(&path, &DatabaseConfig::for_test()).unwrap();
+        let error = check_format(engine.as_ref(), &path).unwrap_err();
         assert!(error.contains("Existing database has no format version"));
     }
 }

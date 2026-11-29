@@ -16,6 +16,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Optional SQLite storage engine (`engine-sqlite`, enabled by default alongside `engine-fjall`) for
+  the main world database, selectable via `--db-engine sqlite` (in `moor`, `moor-daemon`, and
+  `moorc`) or `database.engine: sqlite` in YAML configuration with `database.sqlite` tuning
+  (`page_size`, `cache_size`, `mmap_size`). Existing Fjall and SQLite databases are auto-detected on
+  open, and `TxDB::checkpoint()` now flushes sequence counters and runs `PRAGMA wal_checkpoint` /
+  storage sync.
 - `moo-jsonl` v3 database interchange format (`crates/jsonl`): streaming reader, writer, importer,
   exporter, and offline LambdaMOO/ToastStunt textdump-to-JSONL converter supporting `.jsonl` and
   `.jsonl.gz`. Wired into `--import-format jsonl` in `moor` and `moor-daemon`, `--src-jsonl` /

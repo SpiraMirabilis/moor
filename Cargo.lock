@@ -4405,6 +4405,7 @@ dependencies = [
  "planus",
  "probe",
  "rand 0.10.4",
+ "rusqlite",
  "semver",
  "serde",
  "serde_json",

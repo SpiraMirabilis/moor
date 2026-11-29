@@ -715,7 +715,7 @@ mod tests {
                         "--nocapture",
                     ])
                     .env(PHASE_ENV, phase.to_string())
-                    .env(PATH_ENV, directory.path())
+                    .env(PATH_ENV, directory.path().join("meta.db"))
                     .output()
                     .unwrap();
                 assert!(
@@ -733,7 +733,7 @@ mod tests {
             Symbol::mk(&format!("unrelated-{phase}-{index}"));
         }
         let path_os = std::env::var_os(PATH_ENV).unwrap();
-        let engine = open_engine(Path::new(&path_os), None).unwrap();
+        let engine = open_engine(Path::new(&path_os), &crate::DatabaseConfig::for_test()).unwrap();
         let table = engine
             .open_table("metadata", &TableConfig::default())
             .unwrap();

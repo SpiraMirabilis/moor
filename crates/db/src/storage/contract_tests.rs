@@ -52,7 +52,8 @@ where
 
 fn test_table_lifecycle<F: Fn(&Path) -> Arc<dyn StorageEngine>>(open: &F) {
     let dir = tempfile::tempdir().unwrap();
-    let engine = open(dir.path());
+    let db_path = dir.path().join("test.db");
+    let engine = open(&db_path);
     assert!(!engine.table_exists("alpha"));
     assert_eq!(engine.table_count(), 0);
 
@@ -73,7 +74,8 @@ fn test_table_lifecycle<F: Fn(&Path) -> Arc<dyn StorageEngine>>(open: &F) {
 
 fn test_point_ops_and_ordering<F: Fn(&Path) -> Arc<dyn StorageEngine>>(open: &F) {
     let dir = tempfile::tempdir().unwrap();
-    let engine = open(dir.path());
+    let db_path = dir.path().join("test.db");
+    let engine = open(&db_path);
     let table = engine.open_table("items", &TableConfig::default()).unwrap();
 
     assert_eq!(engine.get(table, b"missing").unwrap(), None);
@@ -131,7 +133,8 @@ fn test_point_ops_and_ordering<F: Fn(&Path) -> Arc<dyn StorageEngine>>(open: &F)
 
 fn test_range_bounds_and_prefix<F: Fn(&Path) -> Arc<dyn StorageEngine>>(open: &F) {
     let dir = tempfile::tempdir().unwrap();
-    let engine = open(dir.path());
+    let db_path = dir.path().join("test.db");
+    let engine = open(&db_path);
     let table = engine
         .open_table("ranges", &TableConfig::default())
         .unwrap();
@@ -212,7 +215,8 @@ fn test_range_bounds_and_prefix<F: Fn(&Path) -> Arc<dyn StorageEngine>>(open: &F
 
 fn test_atomic_multi_table_commit<F: Fn(&Path) -> Arc<dyn StorageEngine>>(open: &F) {
     let dir = tempfile::tempdir().unwrap();
-    let engine = open(dir.path());
+    let db_path = dir.path().join("test.db");
+    let engine = open(&db_path);
     let t1 = engine.open_table("t1", &TableConfig::default()).unwrap();
     let t2 = engine.open_table("t2", &TableConfig::default()).unwrap();
 
@@ -252,7 +256,8 @@ fn test_concurrent_multi_cursor_snapshot_isolation<F: Fn(&Path) -> Arc<dyn Stora
     open: &F,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let engine = open(dir.path());
+    let db_path = dir.path().join("test.db");
+    let engine = open(&db_path);
     let t1 = engine.open_table("s1", &TableConfig::default()).unwrap();
     let t2 = engine.open_table("s2", &TableConfig::default()).unwrap();
 
@@ -342,8 +347,9 @@ fn test_concurrent_multi_cursor_snapshot_isolation<F: Fn(&Path) -> Arc<dyn Stora
 
 fn test_reopen_persistence<F: Fn(&Path) -> Arc<dyn StorageEngine>>(open: &F) {
     let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.db");
     {
-        let engine = open(dir.path());
+        let engine = open(&db_path);
         let t1 = engine
             .open_table("persist_a", &TableConfig::default())
             .unwrap();
@@ -370,7 +376,7 @@ fn test_reopen_persistence<F: Fn(&Path) -> Arc<dyn StorageEngine>>(open: &F) {
         engine.sync().unwrap();
     }
 
-    let reopened = open(dir.path());
+    let reopened = open(&db_path);
     assert!(reopened.table_exists("persist_a"));
     assert!(reopened.table_exists("persist_b"));
     let t1 = reopened
@@ -385,9 +391,10 @@ fn test_reopen_persistence<F: Fn(&Path) -> Arc<dyn StorageEngine>>(open: &F) {
 
 fn test_storage_paths_and_disk_bytes<F: Fn(&Path) -> Arc<dyn StorageEngine>>(open: &F) {
     let dir = tempfile::tempdir().unwrap();
-    let engine = open(dir.path());
+    let db_path = dir.path().join("test.db");
+    let engine = open(&db_path);
     let paths = engine.storage_paths();
     assert!(!paths.is_empty());
-    assert!(paths.iter().any(|p| p == dir.path()));
+    assert!(paths.iter().any(|p| p == &db_path));
     let _bytes = engine.disk_bytes();
 }
