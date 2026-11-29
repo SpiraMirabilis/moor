@@ -55,6 +55,10 @@ path = "src/opcode-load-test.rs"
 name = "property-scheduler-load-test"
 path = "src/property-scheduler-load-test.rs"
 
+[[bin]]
+name = "storage-bench"
+path = "src/storage-bench.rs"
+
 [dependencies]
 # Internal Dependencies - Direct DB access only
 moor-common = { path = "../../common" }
@@ -63,9 +67,12 @@ moor-var = { path = "../../var" }
 
 # Other binaries still need these
 moor-compiler = { path = "../../compiler" }
+moor-jsonl = { path = "../../jsonl" }
 moor-kernel = { path = "../../kernel" }
+moor-objdef = { path = "../../objdef" }
 moor-runtime-api = { path = "../../runtime-api" }
 moor-schema = { path = "../../schema" }
+moor-textdump = { path = "../../textdump" }
 moor-zmq-client = { path = "../../zmq-client" }
 
 # Command Line & Configuration
