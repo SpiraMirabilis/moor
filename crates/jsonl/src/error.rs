@@ -52,6 +52,9 @@ pub enum JsonlError {
     #[error("duplicate object record for {0}")]
     DuplicateObject(String),
 
+    #[error("header.players does not match object player flags: {0}")]
+    PlayerMismatch(String),
+
     #[error("invalid object reference: {0}")]
     InvalidObjRef(String),
 

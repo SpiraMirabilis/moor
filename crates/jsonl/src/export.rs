@@ -405,6 +405,8 @@ impl ExportContext {
             owner,
             location,
             parents,
+            contents: None,
+            children: None,
             last_move,
             metadata,
             verbs,

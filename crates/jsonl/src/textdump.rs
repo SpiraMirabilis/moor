@@ -483,6 +483,8 @@ pub fn convert_textdump_model_to_writer<W: Write>(
             owner,
             location,
             parents,
+            contents: None,
+            children: None,
             last_move,
             metadata: BTreeMap::new(),
             verbs,

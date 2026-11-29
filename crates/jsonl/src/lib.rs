@@ -33,7 +33,7 @@ pub use model::{
     JSONL_FORMAT_NAME, JSONL_FORMAT_VERSION, JsonlCodeForm, JsonlEnd, JsonlErrorValue,
     JsonlFlyweight, JsonlHeader, JsonlLambda, JsonlLastMove, JsonlMetadata, JsonlNativeVerb,
     JsonlObjRef, JsonlObject, JsonlOverride, JsonlProperty, JsonlRecord, JsonlRuntime, JsonlSource,
-    JsonlValue, JsonlVerb, features, validate_uuobj_str,
+    JsonlValue, JsonlVerb, JsonlWaif, features, validate_uuobj_str,
 };
 pub use textdump::{
     TextdumpToJsonlOptions, convert_textdump_model_to_writer, convert_textdump_reader_to_jsonl,
