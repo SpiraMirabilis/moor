@@ -36,7 +36,7 @@ use moor_var::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::BufRead,
     path::Path,
 };
@@ -280,10 +280,23 @@ impl<'a> ImportContext<'a> {
             }
             JsonlValue::Map(entries) => {
                 let mut pairs = Vec::with_capacity(entries.len());
+                let mut seen_keys: BTreeSet<Var> = BTreeSet::new();
                 for (k, v) in entries {
                     let key_var = self.value_to_var(k)?;
                     validate_map_key(&key_var)?;
                     let val_var = self.value_to_var(v)?;
+                    if !seen_keys.insert(key_var.clone()) {
+                        match self.options.on_unsupported {
+                            UnsupportedPolicy::Fail => {
+                                return Err(JsonlError::InvalidValue(format!(
+                                    "duplicate or colliding map key: {key_var:?}"
+                                )));
+                            }
+                            UnsupportedPolicy::Substitute => {
+                                self.report.record_substitution("map_key_collision");
+                            }
+                        }
+                    }
                     pairs.push((key_var, val_var));
                 }
                 Ok(v_map(&pairs))
@@ -445,7 +458,7 @@ impl<'a> ImportContext<'a> {
 
 fn validate_map_key(key: &Var) -> Result<(), JsonlError> {
     match key.variant() {
-        Variant::List(_) | Variant::Map(_) | Variant::Binary(_) => Err(JsonlError::InvalidValue(
+        Variant::List(_) | Variant::Map(_) | Variant::None => Err(JsonlError::InvalidValue(
             format!("invalid MOO map key type: {:?}", key.type_code()),
         )),
         _ => Ok(()),
@@ -478,7 +491,11 @@ fn parse_builtin_error_code(name: &str) -> Option<ErrorCode> {
     }
 }
 
-fn parse_obj_flags(names: &[String]) -> Result<BitEnum<ObjFlag>, JsonlError> {
+fn parse_obj_flags(
+    names: &[String],
+    policy: UnsupportedPolicy,
+    report: &mut JsonlImportReport,
+) -> Result<BitEnum<ObjFlag>, JsonlError> {
     let mut flags = BitEnum::new();
     for name in names {
         match name.as_str() {
@@ -488,6 +505,17 @@ fn parse_obj_flags(names: &[String]) -> Result<BitEnum<ObjFlag>, JsonlError> {
             "read" => flags.set(ObjFlag::Read),
             "write" => flags.set(ObjFlag::Write),
             "fertile" => flags.set(ObjFlag::Fertile),
+            "anonymous" => match policy {
+                UnsupportedPolicy::Fail => {
+                    return Err(JsonlError::UnsupportedFeature {
+                        feature: "anonymous_flag".to_string(),
+                        detail: "mooR does not have a per-object 'anonymous' flag".to_string(),
+                    });
+                }
+                UnsupportedPolicy::Substitute => {
+                    report.record_substitution("object_flag:anonymous");
+                }
+            },
             other => {
                 return Err(JsonlError::InvalidPerms(
                     other.to_string(),
@@ -614,6 +642,37 @@ pub fn import_jsonl_reader<R: BufRead>(
         }
     }
 
+    // Validate that header.players matches the set of objects carrying the "player" flag.
+    let mut header_players = HashSet::with_capacity(header.players.len());
+    for player in &header.players {
+        if !header_players.insert(player.clone()) {
+            return Err(JsonlError::PlayerMismatch(format!(
+                "duplicate player entry {player} in header.players"
+            )));
+        }
+    }
+    let mut flagged_players = HashSet::new();
+    for obj in &objects {
+        if obj.flags.iter().any(|flag| flag == "player") {
+            flagged_players.insert(obj.id.clone());
+        }
+    }
+    if header_players != flagged_players {
+        let mut missing_flag: Vec<String> = header_players
+            .difference(&flagged_players)
+            .map(ToString::to_string)
+            .collect();
+        missing_flag.sort();
+        let mut missing_header: Vec<String> = flagged_players
+            .difference(&header_players)
+            .map(ToString::to_string)
+            .collect();
+        missing_header.sort();
+        return Err(JsonlError::PlayerMismatch(format!(
+            "in header.players without player flag: {missing_flag:?}; with player flag not in header.players: {missing_header:?}"
+        )));
+    }
+
     // Pass 1a: Create objects (owners and hierarchy follow once all objects exist).
     let mut resolved_objects: Vec<(Obj, JsonlObject, bool)> = Vec::with_capacity(objects.len());
     for obj in objects {
@@ -632,7 +691,7 @@ pub fn import_jsonl_reader<R: BufRead>(
             }
         }
         let oid = ctx.resolve_obj_ref(&obj.id)?;
-        let flags = parse_obj_flags(&obj.flags)?;
+        let flags = parse_obj_flags(&obj.flags, options.on_unsupported, &mut ctx.report)?;
         let had_extra_parents = obj.parents.len() > 1;
         if had_extra_parents {
             match options.on_unsupported {

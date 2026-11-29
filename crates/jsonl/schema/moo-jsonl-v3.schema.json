@@ -167,7 +167,34 @@
           "type": "object",
           "required": ["waif"],
           "additionalProperties": false,
-          "properties": { "waif": { "type": "object" } }
+          "properties": {
+            "waif": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "required": ["id", "class", "owner", "props"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": { "type": "integer", "minimum": 0 },
+                    "class": { "$ref": "#/$defs/objRef" },
+                    "owner": { "$ref": "#/$defs/objRef" },
+                    "props": {
+                      "type": "object",
+                      "additionalProperties": { "$ref": "#/$defs/value" }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": ["ref"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "ref": { "type": "integer", "minimum": 0 }
+                  }
+                }
+              ]
+            }
+          }
         },
         {
           "type": "object",
@@ -229,12 +256,20 @@
           "type": "array",
           "items": {
             "type": "string",
-            "enum": ["player", "programmer", "wizard", "read", "write", "fertile"]
+            "enum": ["player", "programmer", "wizard", "read", "write", "fertile", "anonymous"]
           }
         },
         "owner": { "$ref": "#/$defs/objRef" },
         "location": { "$ref": "#/$defs/objRef" },
         "parents": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/objRef" }
+        },
+        "contents": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/objRef" }
+        },
+        "children": {
           "type": "array",
           "items": { "$ref": "#/$defs/objRef" }
         },

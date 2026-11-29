@@ -14,12 +14,15 @@
 use moor_common::model::{CommitResult, HasUuid, PropFlag, ValSet, WorldStateSource};
 use moor_db::{Database, DatabaseConfig, TxDB};
 use moor_jsonl::{
-    JsonlError, JsonlExportOptions, JsonlImportOptions, JsonlReader, JsonlRecord,
-    UnsupportedPolicy, convert_textdump_reader_to_jsonl, export_snapshot_to_path,
-    export_snapshot_to_writer, import_jsonl_path, import_jsonl_reader,
+    JsonlError, JsonlExportOptions, JsonlImportOptions, JsonlObjRef, JsonlReader, JsonlRecord,
+    JsonlValue, JsonlWaif, UnsupportedPolicy, convert_textdump_reader_to_jsonl,
+    export_snapshot_to_path, export_snapshot_to_writer, import_jsonl_path, import_jsonl_reader,
 };
 use moor_objdef::{ObjectDumpOptions, dump_snapshot_object_definitions_with_options};
-use moor_var::{ErrorCode, NOTHING, Obj, Sequence, Symbol, UuObjid, Variant, program::ProgramType};
+use moor_var::{
+    Associative, ErrorCode, NOTHING, Obj, Sequence, Symbol, UuObjid, Variant, program::ProgramType,
+    v_binary, v_str,
+};
 use pretty_assertions::assert_eq;
 use std::{
     collections::BTreeMap,
@@ -345,6 +348,43 @@ fn fixture_multiple_inheritance_fail_and_substitute() {
         tint.value.as_ref().and_then(|v| v.as_string()),
         Some("#ff00aa")
     );
+
+    // Verify JsonlReader decodes structured waif Def/Ref and optional children ordering hints.
+    let mut raw_reader = JsonlReader::new(
+        moor_jsonl::open_jsonl_reader(&fixture_path("multiple_inheritance.jsonl")).unwrap(),
+    )
+    .unwrap();
+    let Some(JsonlRecord::Object(parent_a)) = raw_reader.next_record().unwrap() else {
+        panic!("expected ParentA");
+    };
+    assert_eq!(
+        parent_a.children,
+        Some(vec![JsonlObjRef::Obj(2), JsonlObjRef::Obj(4)])
+    );
+    let _ = raw_reader.next_record().unwrap();
+    let _ = raw_reader.next_record().unwrap();
+    let Some(JsonlRecord::Object(raw_child)) = raw_reader.next_record().unwrap() else {
+        panic!("expected Child");
+    };
+    let raw_top_waif = raw_child
+        .properties
+        .iter()
+        .find(|p| p.name == "top_waif")
+        .unwrap();
+    assert!(matches!(
+        raw_top_waif.value.as_ref(),
+        Some(JsonlValue::Waif(w)) if matches!(w.as_ref(), JsonlWaif::Def { id: 0, .. })
+    ));
+    let raw_nested_waif = raw_child
+        .properties
+        .iter()
+        .find(|p| p.name == "nested_waif")
+        .unwrap();
+    assert!(matches!(
+        raw_nested_waif.value.as_ref(),
+        Some(JsonlValue::List(items))
+            if matches!(items.first(), Some(JsonlValue::Waif(w)) if matches!(w.as_ref(), JsonlWaif::Ref { ref_id: 0 }))
+    ));
 }
 
 #[test]
@@ -583,6 +623,184 @@ fn textdump_to_jsonl_fixes_vf_debug_and_preserves_max_object() {
     assert_eq!(snap.max_object().unwrap(), Obj::mk_id(1));
     let _ = UuObjid::from_uuid_string("048D05-1234567890").unwrap();
     let _ = db.new_world_state().unwrap();
+}
+
+#[test]
+fn header_players_mismatch_with_object_flags_is_rejected() {
+    let mismatched = concat!(
+        r#"{"t":"header","format":"moo-jsonl","version":3,"source":{"server":"moor","version":"1.0.0","dialect":"moor"},"features":[],"max_object":1,"players":[{"obj":1}]}"#,
+        "\n",
+        r#"{"t":"object","id":{"obj":0},"name":"System","flags":[],"owner":{"obj":0},"location":{"obj":-1},"parents":[],"verbs":[],"properties":[],"overrides":[]}"#,
+        "\n",
+        r#"{"t":"object","id":{"obj":1},"name":"NotAPlayer","flags":[],"owner":{"obj":0},"location":{"obj":-1},"parents":[],"verbs":[],"properties":[],"overrides":[]}"#,
+        "\n",
+        r#"{"t":"end","objects":2}"#,
+        "\n"
+    );
+    let (db, _dir) = open_temp_db();
+    let mut loader = db.loader_client().unwrap();
+    let err = import_jsonl_reader(
+        loader.as_mut(),
+        Cursor::new(mismatched.as_bytes()),
+        &JsonlImportOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, JsonlError::PlayerMismatch(_)), "{err:?}");
+
+    let missing_in_header = concat!(
+        r#"{"t":"header","format":"moo-jsonl","version":3,"source":{"server":"moor","version":"1.0.0","dialect":"moor"},"features":[],"max_object":1,"players":[]}"#,
+        "\n",
+        r#"{"t":"object","id":{"obj":0},"name":"System","flags":[],"owner":{"obj":0},"location":{"obj":-1},"parents":[],"verbs":[],"properties":[],"overrides":[]}"#,
+        "\n",
+        r#"{"t":"object","id":{"obj":1},"name":"Wizard","flags":["player"],"owner":{"obj":1},"location":{"obj":-1},"parents":[],"verbs":[],"properties":[],"overrides":[]}"#,
+        "\n",
+        r#"{"t":"end","objects":2}"#,
+        "\n"
+    );
+    let (db2, _dir2) = open_temp_db();
+    let mut loader2 = db2.loader_client().unwrap();
+    let err2 = import_jsonl_reader(
+        loader2.as_mut(),
+        Cursor::new(missing_in_header.as_bytes()),
+        &JsonlImportOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err2, JsonlError::PlayerMismatch(_)), "{err2:?}");
+}
+
+#[test]
+fn anonymous_flag_bytes_map_keys_collisions_runtime_before_objects_and_unprogrammed_verb() {
+    // 1. Runtime before objects, contents/children ordering hints, bytes map key, unprogrammed verb.
+    let valid_jsonl = concat!(
+        r#"{"t":"header","format":"moo-jsonl","version":3,"source":{"server":"toaststunt","version":"2.7.0","dialect":"toaststunt"},"features":["bytes","map"],"max_object":1,"players":[]}"#,
+        "\n",
+        r#"{"t":"runtime","server":"toaststunt","version":"2.7.0","data":{"tasks":[]}}"#,
+        "\n",
+        r#"{"t":"object","id":{"obj":0},"name":"Room","flags":["read"],"owner":{"obj":0},"location":{"obj":-1},"parents":[],"contents":[{"obj":1}],"children":[{"obj":1}],"verbs":[{"names":["unprog"],"owner":{"obj":0},"perms":"rxd","args":["none","none"],"prep":"none","code":null,"code_form":null}],"properties":[{"name":"bmap","owner":{"obj":0},"perms":"rc","value":{"map":[[{"bytes":"AQID"},"ok"]]}}],"overrides":[]}"#,
+        "\n",
+        r#"{"t":"object","id":{"obj":1},"name":"Child","flags":["read"],"owner":{"obj":0},"location":{"obj":0},"parents":[{"obj":0}],"verbs":[],"properties":[],"overrides":[]}"#,
+        "\n",
+        r#"{"t":"end","objects":2}"#,
+        "\n"
+    );
+    let (db, _dir) = open_temp_db();
+    let mut loader = db.loader_client().unwrap();
+    let report = import_jsonl_reader(
+        loader.as_mut(),
+        Cursor::new(valid_jsonl.as_bytes()),
+        &JsonlImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.objects, 2);
+    assert_eq!(report.verbs, 1);
+    assert_eq!(report.properties, 1);
+    assert!(matches!(
+        loader.commit().unwrap(),
+        CommitResult::Success { .. }
+    ));
+    db.wait_for_persistence().unwrap();
+
+    let snap = db.create_snapshot().unwrap();
+    let props = snap.get_property_snapshots(&Obj::mk_id(0)).unwrap();
+    let bmap = props
+        .iter()
+        .find(|p| p.definition.name() == Symbol::mk("bmap"))
+        .unwrap()
+        .value
+        .as_ref()
+        .unwrap();
+    let Variant::Map(m) = bmap.variant() else {
+        panic!("expected map");
+    };
+    assert_eq!(m.get(&v_binary(vec![1, 2, 3])).unwrap(), v_str("ok"));
+
+    // 2. "anonymous" flag: Fail rejects, Substitute drops and records substitution.
+    let anon_flag_jsonl = concat!(
+        r#"{"t":"header","format":"moo-jsonl","version":3,"source":{"server":"toaststunt","version":"2.7.0","dialect":"toaststunt"},"features":[],"max_object":0,"players":[]}"#,
+        "\n",
+        r#"{"t":"object","id":{"obj":0},"name":"Proto","flags":["read","anonymous"],"owner":{"obj":0},"location":{"obj":-1},"parents":[],"verbs":[],"properties":[],"overrides":[]}"#,
+        "\n",
+        r#"{"t":"end","objects":1}"#,
+        "\n"
+    );
+    let (db_af_fail, _dir_af_fail) = open_temp_db();
+    let mut loader_af_fail = db_af_fail.loader_client().unwrap();
+    let err = import_jsonl_reader(
+        loader_af_fail.as_mut(),
+        Cursor::new(anon_flag_jsonl.as_bytes()),
+        &JsonlImportOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, JsonlError::UnsupportedFeature { ref feature, .. } if feature == "anonymous_flag"),
+        "{err:?}"
+    );
+
+    let (db_af_sub, _dir_af_sub) = open_temp_db();
+    let mut loader_af_sub = db_af_sub.loader_client().unwrap();
+    let sub_opts = JsonlImportOptions {
+        on_unsupported: UnsupportedPolicy::Substitute,
+        ..Default::default()
+    };
+    let af_report = import_jsonl_reader(
+        loader_af_sub.as_mut(),
+        Cursor::new(anon_flag_jsonl.as_bytes()),
+        &sub_opts,
+    )
+    .unwrap();
+    assert_eq!(
+        af_report.substitutions.get("object_flag:anonymous"),
+        Some(&1)
+    );
+
+    // 3. Case-insensitive map key collision: Fail rejects, Substitute keeps last and records substitution.
+    let colliding_map_jsonl = concat!(
+        r#"{"t":"header","format":"moo-jsonl","version":3,"source":{"server":"moor","version":"1.0.0","dialect":"moor"},"features":["map"],"max_object":0,"players":[]}"#,
+        "\n",
+        r#"{"t":"object","id":{"obj":0},"name":"Sys","flags":[],"owner":{"obj":0},"location":{"obj":-1},"parents":[],"verbs":[],"properties":[{"name":"m","owner":{"obj":0},"perms":"rc","value":{"map":[["A",1],["a",2]]}}],"overrides":[]}"#,
+        "\n",
+        r#"{"t":"end","objects":1}"#,
+        "\n"
+    );
+    let (db_mc_fail, _dir_mc_fail) = open_temp_db();
+    let mut loader_mc_fail = db_mc_fail.loader_client().unwrap();
+    let err = import_jsonl_reader(
+        loader_mc_fail.as_mut(),
+        Cursor::new(colliding_map_jsonl.as_bytes()),
+        &JsonlImportOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, JsonlError::InvalidValue(_)), "{err:?}");
+
+    let (db_mc_sub, _dir_mc_sub) = open_temp_db();
+    let mut loader_mc_sub = db_mc_sub.loader_client().unwrap();
+    let mc_report = import_jsonl_reader(
+        loader_mc_sub.as_mut(),
+        Cursor::new(colliding_map_jsonl.as_bytes()),
+        &sub_opts,
+    )
+    .unwrap();
+    assert_eq!(mc_report.substitutions.get("map_key_collision"), Some(&1));
+    assert!(matches!(
+        loader_mc_sub.commit().unwrap(),
+        CommitResult::Success { .. }
+    ));
+    db_mc_sub.wait_for_persistence().unwrap();
+
+    let mc_snap = db_mc_sub.create_snapshot().unwrap();
+    let mc_props = mc_snap.get_property_snapshots(&Obj::mk_id(0)).unwrap();
+    let m_val = mc_props
+        .iter()
+        .find(|p| p.definition.name() == Symbol::mk("m"))
+        .unwrap()
+        .value
+        .as_ref()
+        .unwrap();
+    let Variant::Map(m) = m_val.variant() else {
+        panic!("expected map");
+    };
+    assert_eq!(m.len(), 1);
+    assert_eq!(m.get(&v_str("a")).unwrap().as_integer(), Some(2));
 }
 
 #[test]

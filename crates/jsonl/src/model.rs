@@ -270,6 +270,12 @@ pub struct JsonlObject {
     pub location: JsonlObjRef,
     #[serde(default)]
     pub parents: Vec<JsonlObjRef>,
+    /// Optional ordering hint for `object.contents`; readers may use or ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contents: Option<Vec<JsonlObjRef>>,
+    /// Optional ordering hint for `children(object)`; readers may use or ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children: Option<Vec<JsonlObjRef>>,
     #[serde(default)]
     pub last_move: Option<JsonlLastMove>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -319,6 +325,24 @@ pub struct JsonlLambda {
     pub self_var: Option<String>,
 }
 
+/// ToastStunt WAIF value: either a first-occurrence definition (with dump-local `id` and
+/// name-keyed non-clear local properties) or a shared back-reference (`{"ref": id}`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JsonlWaif {
+    Ref {
+        #[serde(rename = "ref")]
+        ref_id: u64,
+    },
+    Def {
+        id: u64,
+        class: JsonlObjRef,
+        owner: JsonlObjRef,
+        #[serde(default)]
+        props: BTreeMap<String, JsonlValue>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonlValue {
     Int(i64),
@@ -333,7 +357,7 @@ pub enum JsonlValue {
     Sym(String),
     Flyweight(Box<JsonlFlyweight>),
     Lambda(Box<JsonlLambda>),
-    Waif(serde_json::Value),
+    Waif(Box<JsonlWaif>),
     Color(String),
     None,
     UnknownTag { tag: String, raw: serde_json::Value },
@@ -589,7 +613,7 @@ impl<'de> Deserialize<'de> for JsonlValue {
                     "sym" => JsonlValue::Sym(map.next_value()?),
                     "flyweight" => JsonlValue::Flyweight(Box::new(map.next_value()?)),
                     "lambda" => JsonlValue::Lambda(Box::new(map.next_value()?)),
-                    "waif" => JsonlValue::Waif(map.next_value()?),
+                    "waif" => JsonlValue::Waif(Box::new(map.next_value()?)),
                     "color" => JsonlValue::Color(map.next_value()?),
                     "none" => {
                         let flag: bool = map.next_value()?;
