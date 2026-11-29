@@ -23,8 +23,8 @@ use std::sync::Arc;
 #[cfg(test)]
 use crate::tx::Canonical;
 use crate::tx::{
-    CheckRelation, OwnedPart, RelationIndex, RelationTransaction,
-    indexes::{HashRelationIndex, SecondaryIndexRelation},
+    CheckRelation, LiveRootLookup, OwnedPart, RelationIndex, RelationTransaction,
+    indexes::{HashRelationIndex, PagedRelationIndex, SecondaryIndexRelation},
 };
 
 type SeededIndex<Domain, Codomain> = (Box<dyn RelationIndex<Domain, Codomain>>, Timestamp);
@@ -32,7 +32,45 @@ type SeededIndex<Domain, Codomain> = (Box<dyn RelationIndex<Domain, Codomain>>, 
 use arc_swap::ArcSwap;
 
 /// Represents the current "canonical" state of a relation.
-type IndexFactory<Domain, Codomain> = fn() -> Box<dyn RelationIndex<Domain, Codomain>>;
+enum IndexFactory<Domain, Codomain>
+where
+    Domain: RelationDomain,
+    Codomain: RelationCodomain,
+{
+    Static(fn() -> Box<dyn RelationIndex<Domain, Codomain>>),
+    Paged(fn(&Domain, &Codomain) -> usize),
+}
+
+impl<Domain, Codomain> Clone for IndexFactory<Domain, Codomain>
+where
+    Domain: RelationDomain,
+    Codomain: RelationCodomain,
+{
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Domain, Codomain> Copy for IndexFactory<Domain, Codomain>
+where
+    Domain: RelationDomain,
+    Codomain: RelationCodomain,
+{
+}
+
+impl<Domain, Codomain> IndexFactory<Domain, Codomain>
+where
+    Domain: RelationDomain,
+    Codomain: RelationCodomain,
+{
+    fn build(&self) -> Box<dyn RelationIndex<Domain, Codomain>> {
+        match self {
+            Self::Static(f) => f(),
+            Self::Paged(size_fn) => Box::new(PagedRelationIndex::new(*size_fn)),
+        }
+    }
+}
+
 fn primary_index_factory<Domain, Codomain>() -> Box<dyn RelationIndex<Domain, Codomain>>
 where
     Domain: RelationDomain,
@@ -69,15 +107,28 @@ where
     Codomain: RelationCodomain,
 {
     pub fn new(relation_name: Symbol, source: Arc<Source>) -> Self {
+        let index_factory = IndexFactory::Static(primary_index_factory::<Domain, Codomain>);
         Self {
             relation_name,
             source,
-            index_factory: primary_index_factory::<Domain, Codomain>,
+            index_factory,
             #[cfg(test)]
-            test_index: Arc::new(ArcSwap::new(Arc::new(primary_index_factory::<
-                Domain,
-                Codomain,
-            >()))),
+            test_index: Arc::new(ArcSwap::new(Arc::new(index_factory.build()))),
+        }
+    }
+
+    pub fn new_paged(
+        relation_name: Symbol,
+        source: Arc<Source>,
+        size_fn: fn(&Domain, &Codomain) -> usize,
+    ) -> Self {
+        let index_factory = IndexFactory::Paged(size_fn);
+        Self {
+            relation_name,
+            source,
+            index_factory,
+            #[cfg(test)]
+            test_index: Arc::new(ArcSwap::new(Arc::new(index_factory.build()))),
         }
     }
 
@@ -85,15 +136,13 @@ where
     where
         Codomain: RelationCodomainHashable,
     {
+        let index_factory = IndexFactory::Static(secondary_index_factory::<Domain, Codomain>);
         Self {
             relation_name,
             source,
-            index_factory: secondary_index_factory::<Domain, Codomain>,
+            index_factory,
             #[cfg(test)]
-            test_index: Arc::new(ArcSwap::new(Arc::new(secondary_index_factory::<
-                Domain,
-                Codomain,
-            >()))),
+            test_index: Arc::new(ArcSwap::new(Arc::new(index_factory.build()))),
         }
     }
 
@@ -109,10 +158,22 @@ where
     pub(crate) fn seeded_index_with_max_timestamp(
         &self,
     ) -> Result<SeededIndex<Domain, Codomain>, Error> {
-        let mut index = (self.index_factory)();
+        let mut index = self.index_factory.build();
         let max_timestamp = self.source.seed(index.as_mut())?;
         index.set_provider_fully_loaded(true);
         Ok((index, max_timestamp))
+    }
+
+    /// Create an empty index with `provider_fully_loaded = false` for lazy startup.
+    pub(crate) fn empty_lazy_index(&self) -> Box<dyn RelationIndex<Domain, Codomain>> {
+        let mut index = self.index_factory.build();
+        index.set_provider_fully_loaded(false);
+        index
+    }
+
+    /// Scan stored timestamps without loading values into the index.
+    pub(crate) fn max_timestamp_from_provider(&self) -> Result<Timestamp, Error> {
+        self.source.max_timestamp()
     }
 
     pub fn start_from_index(
@@ -134,8 +195,16 @@ where
         owner: &Arc<Owner>,
         index: OwnedPart<Owner, dyn RelationIndex<Domain, Codomain>>,
         source: OwnedPart<Owner, Source>,
+        live_root_lookup: Option<LiveRootLookup<Owner, Domain>>,
     ) -> RelationTransaction<Domain, Codomain, Source, Owner> {
-        RelationTransaction::new_borrowed(*tx, self.relation_name, owner, index, source)
+        RelationTransaction::new_borrowed(
+            *tx,
+            self.relation_name,
+            owner,
+            index,
+            source,
+            live_root_lookup,
+        )
     }
 
     /// This relation's source, for transactions to borrow.
@@ -1063,7 +1132,9 @@ mod tests {
         // Create relation with secondary index support
         let relation = Arc::new(Relation {
             relation_name: Symbol::mk("test"),
-            index_factory: secondary_index_factory::<TestDomain, TestCodomain>,
+            index_factory: IndexFactory::Static(
+                secondary_index_factory::<TestDomain, TestCodomain>,
+            ),
             test_index: Arc::new(ArcSwap::new(Arc::new(Box::new(
                 SecondaryIndexRelation::new(),
             )))),

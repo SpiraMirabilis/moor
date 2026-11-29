@@ -71,6 +71,51 @@ impl PropertyValueProvider {
     pub fn table(&self) -> TableId {
         self.table
     }
+
+    /// Scan all property values stored on `obj` via an `Obj` key prefix range scan.
+    pub(crate) fn scan_for_obj(
+        &self,
+        obj: &moor_var::Obj,
+    ) -> Result<Vec<(Timestamp, PropertyKey, Var)>, Error> {
+        let prefix = ByteView::from(zerocopy::IntoBytes::as_bytes(obj));
+        let records = self.engine.range(self.table, KeyRange::Prefix(prefix))?;
+        let mut result = Vec::new();
+        for entry in PropertyValueScan::new(records, PROPERTY_VALUE_CHAIN_LIMITS) {
+            let (property, reconstructed) =
+                entry.map_err(|error| Error::RetrievalFailure(error.to_string()))?;
+            if property.obj() == *obj {
+                result.push((
+                    reconstructed.logical_timestamp,
+                    property,
+                    reconstructed.value,
+                ));
+            }
+        }
+        Ok(result)
+    }
+
+    /// Stream all property values from a point-in-time storage snapshot without buffering the
+    /// whole table or populating any in-memory index.
+    pub(crate) fn scan_snapshot<F>(
+        &self,
+        snapshot: &dyn crate::storage::EngineSnapshot,
+        mut visit: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(Timestamp, PropertyKey, Var) -> Result<(), Error>,
+    {
+        let records = snapshot.range(self.table, KeyRange::All)?;
+        for entry in PropertyValueScan::new(records, PROPERTY_VALUE_CHAIN_LIMITS) {
+            let (property, reconstructed) =
+                entry.map_err(|error| Error::RetrievalFailure(error.to_string()))?;
+            visit(
+                reconstructed.logical_timestamp,
+                property,
+                reconstructed.value,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl RelationStorage<PropertyKey, Var> for PropertyValueProvider {
@@ -175,5 +220,13 @@ impl Provider<PropertyKey, Var> for PropertyValueProvider {
         }
         *self.seeded_chains.lock().unwrap() = chains;
         Ok(max_timestamp)
+    }
+
+    fn max_timestamp(&self) -> Result<Timestamp, Error> {
+        super::property_value_store::scan_property_value_max_timestamp(
+            self.engine.as_ref(),
+            self.table,
+        )
+        .map_err(|error| Error::RetrievalFailure(error.to_string()))
     }
 }

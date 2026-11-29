@@ -403,6 +403,13 @@ impl PropertyValueChain {
         self.record_versions.iter().copied()
     }
 
+    pub fn last_version(&self) -> u64 {
+        *self
+            .record_versions
+            .last()
+            .expect("PropertyValueChain always contains at least one record")
+    }
+
     pub fn reaches_limit(&self, additional_bytes: usize, limits: PropertyValueChainLimits) -> bool {
         self.record_versions.len() >= limits.max_records
             || self.append_bytes.saturating_add(additional_bytes) > limits.max_append_bytes
@@ -412,6 +419,75 @@ impl PropertyValueChain {
         self.record_versions.push(record_version);
         self.append_bytes = self.append_bytes.saturating_add(append_bytes);
     }
+}
+
+/// Rebuild a single property's [`PropertyValueChain`] by scanning only its record keys and headers
+/// without decoding any `Var` payloads.
+pub(crate) fn load_property_value_chain(
+    engine: &dyn crate::storage::StorageEngine,
+    table: crate::storage::TableId,
+    property: &PropertyKey,
+) -> Result<Option<PropertyValueChain>, PropertyValueRecordError> {
+    let (start, end) = property_value_record_bounds(property);
+    let records = engine
+        .range(
+            table,
+            crate::storage::KeyRange::Inclusive(
+                ByteView::from(&start[..]),
+                ByteView::from(&end[..]),
+            ),
+        )
+        .map_err(|error| PropertyValueRecordError::Storage(error.to_string()))?;
+
+    let mut chain: Option<PropertyValueChain> = None;
+    let mut last_version: Option<u64> = None;
+    for entry in records {
+        let (key, value) =
+            entry.map_err(|error| PropertyValueRecordError::Storage(error.to_string()))?;
+        let key = decode_property_value_record_key(&key)?;
+        if key.property != *property {
+            return Err(PropertyValueRecordError::MultipleProperties);
+        }
+        if last_version.is_some_and(|prev| key.record_version <= prev) {
+            return Err(PropertyValueRecordError::RecordOrder);
+        }
+        let header = decode_property_value_record(&value)?;
+        match (&mut chain, header.kind) {
+            (None, PropertyValueRecordKind::Full) => {
+                chain = Some(PropertyValueChain::full(key.record_version));
+            }
+            (None, PropertyValueRecordKind::ListAppend) => {
+                return Err(PropertyValueRecordError::MissingFullRecord);
+            }
+            (Some(_), PropertyValueRecordKind::Full) => {
+                return Err(PropertyValueRecordError::UnexpectedFullRecord);
+            }
+            (Some(existing), PropertyValueRecordKind::ListAppend) => {
+                existing.push_append(key.record_version, header.payload.len());
+            }
+        }
+        last_version = Some(key.record_version);
+    }
+    Ok(chain)
+}
+
+/// Scan only 16-byte record headers in `object_propvalues` to find the maximum committed logical
+/// timestamp (fallback for legacy databases opened lazily before `committed_ts` was persisted).
+pub(crate) fn scan_property_value_max_timestamp(
+    engine: &dyn crate::storage::StorageEngine,
+    table: crate::storage::TableId,
+) -> Result<Timestamp, PropertyValueRecordError> {
+    let mut max_ts = Timestamp(0);
+    let records = engine
+        .range(table, crate::storage::KeyRange::All)
+        .map_err(|error| PropertyValueRecordError::Storage(error.to_string()))?;
+    for entry in records {
+        let (_key, value) =
+            entry.map_err(|error| PropertyValueRecordError::Storage(error.to_string()))?;
+        let header = decode_property_value_record(&value)?;
+        max_ts = max_ts.max(header.logical_timestamp);
+    }
+    Ok(max_ts)
 }
 
 #[derive(Clone, Debug, PartialEq)]

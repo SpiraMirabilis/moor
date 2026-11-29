@@ -159,6 +159,26 @@ struct Args {
     db_engine: Option<DbEngineArg>,
 
     #[arg(
+        long,
+        value_name = "MIB",
+        help = "Memory budget in MiB for paged property values and verb programs (0 disables; takes precedence over --db-cache-seconds)"
+    )]
+    db_cache_mb: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        help = "Evict paged property values and verb programs for objects idle at least this many seconds (0 disables; ignored when --db-cache-mb is set)"
+    )]
+    db_cache_seconds: Option<u64>,
+
+    #[arg(
+        long,
+        help = "Start property values and verb programs lazily without a full startup seed (enabled automatically when --db-cache-mb or --db-cache-seconds is set)"
+    )]
+    db_lazy_load: bool,
+
+    #[arg(
         short,
         long,
         value_name = "import",
@@ -684,6 +704,24 @@ fn apply_cli_overrides(args: &Args, config: &mut CombinedConfig) {
             .database
             .get_or_insert_with(DatabaseConfig::default)
             .engine = Some(engine.into());
+    }
+    if let Some(cache_mb) = args.db_cache_mb {
+        config
+            .database
+            .get_or_insert_with(DatabaseConfig::default)
+            .db_cache_mb = Some(cache_mb);
+    }
+    if let Some(cache_seconds) = args.db_cache_seconds {
+        config
+            .database
+            .get_or_insert_with(DatabaseConfig::default)
+            .db_cache_seconds = Some(cache_seconds);
+    }
+    if args.db_lazy_load {
+        config
+            .database
+            .get_or_insert_with(DatabaseConfig::default)
+            .lazy_load = Some(true);
     }
     if let Some(import) = args.import.as_ref() {
         config.import_export.input_path = Some(import.clone());

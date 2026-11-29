@@ -52,6 +52,16 @@ pub trait Provider<Domain, Codomain>: Clone {
         }
         Ok(max_timestamp)
     }
+
+    /// Scan stored timestamps without retaining values in memory (used only when opening a
+    /// pre-Phase-E database lazily before `committed_ts` was persisted).
+    fn max_timestamp(&self) -> Result<Timestamp, Error> {
+        let mut max_timestamp = Timestamp(0);
+        for (timestamp, _, _) in self.scan(&|_, _| true)? {
+            max_timestamp = max_timestamp.max(timestamp);
+        }
+        Ok(max_timestamp)
+    }
 }
 
 /// How a relation's committed changes become writes for the batch writer.

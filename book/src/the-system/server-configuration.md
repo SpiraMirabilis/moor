@@ -264,6 +264,13 @@ and workload settings.
 - `--db <NAME>` (default: `world.db`): Name of the main database within the directory
 - `--db-engine <ENGINE>`: Storage engine for new main databases (`fjall`, `sqlite`, or `redb`;
   default: `fjall`). Existing databases are auto-detected on open regardless of `--db-engine`.
+- `--db-cache-mb <MIB>`: Memory budget in MiB for paged property values (`object_propvalues`) and
+  verb programs (`object_verbs`). Default is unset (eagerly seeded and unbounded). `0` disables the
+  limit. Takes precedence over `--db-cache-seconds` if both are set.
+- `--db-cache-seconds <SECONDS>`: Evict paged property values and verb programs for objects idle at
+  least this many seconds (`0` disables; ignored when `--db-cache-mb` is set).
+- `--db-lazy-load`: Start `object_propvalues` and `object_verbs` lazily without a full startup seed
+  (enabled automatically whenever `--db-cache-mb` or `--db-cache-seconds` is non-zero).
 - `--connections-file <PATH>` (default: `connections.db`): Path to connections database (relative to
   data directory if not absolute)
 - `--tasks-db <PATH>` (default: `tasks.db`): Path to persistent tasks database (relative to data
@@ -302,6 +309,9 @@ In YAML, configure the engine and optional engine-specific tuning under `databas
 ```yaml
 database:
   engine: sqlite
+  lazy_load: false         # true skips startup seeding of object_propvalues and object_verbs
+  db_cache_mb: 256         # Optional MiB memory budget for paged relations (takes precedence over db_cache_seconds)
+  db_cache_seconds: 0      # Optional idle eviction age in seconds (used when db_cache_mb is unset/0)
   sqlite:
     page_size: 4096      # Applied when creating a new SQLite database
     cache_size: -65536   # PRAGMA cache_size (negative = KiB, positive = pages; default -65536)
@@ -310,6 +320,28 @@ database:
     cache_size_bytes: 67108864 # Page cache size in bytes (default 64 MiB)
     durable_commits: true      # true = fsync per commit group; false = sync on checkpoint/shutdown
 ```
+
+### Paged Property Values and Verb Programs
+
+By default, mooR loads all relations into memory at startup and keeps them unbounded, preserving
+existing deployment behavior. For large worlds where property values (`object_propvalues`) and
+compiled verb programs (`object_verbs`) dominate RAM, you can enable lazy loading and bounded
+eviction:
+
+- **Memory budget (`--db-cache-mb` / `database.db_cache_mb`)**: Keeps the combined in-memory size of
+  `object_propvalues` and `object_verbs` within the configured MiB budget using a background
+  second-chance clock evictor with 10% hysteresis. Structural relations (hierarchy, flags, names,
+  property/verb definitions, permissions, metadata) remain in memory.
+- **Idle-time eviction (`--db-cache-seconds` / `database.db_cache_seconds`)**: Evicts entries for
+  objects not accessed for at least the configured number of seconds. Ignored (with a log warning)
+  when `db_cache_mb` is non-zero.
+- **Runtime overrides via `$server_options`**: Non-negative integer properties
+  `$server_options.db_cache_mb` and `$server_options.db_cache_seconds` override the startup limits
+  when loaded or refreshed via `load_server_options()`. Setting `0` disables the corresponding limit
+  at runtime.
+- **Thrash warning**: If recently evicted entries (within 60 seconds) are repeatedly reloaded and
+  exceed a quarter of `db_cache_mb`, mooR logs a warning (at most once per hour) suggesting a larger
+  cache budget.
 
 ### Converting Between Storage Engines
 

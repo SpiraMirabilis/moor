@@ -16,11 +16,13 @@ use crate::{
     tx::{
         ConflictInfo, ConflictType, Error, RelationCodomain, RelationDomain, RelationIndex,
         Timestamp, Tx,
+        indexes::{Entry, IndexLookup, OverlayRelationIndex},
     },
 };
-use ahash::AHasher;
+use ahash::{AHashMap, AHasher};
 use moor_common::model::WorldStateError;
 use moor_var::Symbol;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::{
     collections::HashMap,
@@ -46,6 +48,7 @@ where
 
     index: Inner<Domain, Codomain, Owner>,
     backing_source: BackingSource<Source, Owner>,
+    live_root_lookup: Option<LiveRootLookup<Owner, Domain>>,
 }
 
 /// Finds a relation's part inside what a transaction's relations borrow from: one allocation per
@@ -54,12 +57,25 @@ where
 /// every transaction on every core.
 pub(crate) type OwnedPart<Owner, T> = for<'a> fn(&'a Owner) -> &'a Arc<T>;
 
+/// Looks up the current canonical root's `commit_version` for a domain key (if `Present` or
+/// `Tombstone`), used by `backing_get` to detect concurrent writes/deletes after eviction.
+pub(crate) type LiveRootLookup<Owner, Domain> = for<'a> fn(&'a Owner, &Domain) -> Option<u64>;
+
 enum BackingSource<Source, Owner> {
     Shared(Arc<Source>),
     Borrowed {
         owner: Arc<Owner>,
         source: OwnedPart<Owner, Source>,
     },
+}
+
+impl<Source, Owner> BackingSource<Source, Owner> {
+    fn owner(&self) -> Option<&Owner> {
+        match self {
+            Self::Shared(_) => None,
+            Self::Borrowed { owner, .. } => Some(owner),
+        }
+    }
 }
 
 impl<Source, Owner> Deref for BackingSource<Source, Owner> {
@@ -80,6 +96,9 @@ where
 {
     local_operations: LocalOperations<Domain, Codomain>,
     master_entries: TransactionIndex<Domain, Codomain, Owner>,
+    /// Transaction-local memoization of tuples faulted in from the backing provider when
+    /// `provider_fully_loaded` is false. Empty (zero heap allocation) for eager relations.
+    faulted_reads: RefCell<AHashMap<Domain, Option<Entry<Codomain>>>>,
     provider_fully_loaded: bool,
 }
 
@@ -190,6 +209,16 @@ where
 /// Alias for the internal map of operations in a working set.
 pub type WorkingSetTuples<Domain, Codomain> =
     HashMap<Domain, Op<Codomain>, BuildHasherDefault<AHasher>>;
+
+pub(crate) type FaultedEntries<Domain, Codomain> = Vec<(Domain, Entry<Codomain>)>;
+pub(crate) type WorkingSetWithFaultIns<Domain, Codomain> = (
+    WorkingSet<Domain, Codomain>,
+    FaultedEntries<Domain, Codomain>,
+);
+type BaseIndexAndFaultIns<Domain, Codomain> = (
+    Arc<dyn RelationIndex<Domain, Codomain>>,
+    FaultedEntries<Domain, Codomain>,
+);
 
 pub struct WorkingSet<Domain, Codomain>
 where
@@ -316,6 +345,7 @@ where
         let inner = Inner {
             local_operations: LocalOperations::new(),
             master_entries: TransactionIndex::Shared(canonical),
+            faulted_reads: RefCell::new(AHashMap::new()),
             provider_fully_loaded,
         };
         RelationTransaction {
@@ -323,6 +353,7 @@ where
             relation_name,
             index: inner,
             backing_source: BackingSource::Shared(backing_source),
+            live_root_lookup: None,
         }
     }
 }
@@ -351,6 +382,7 @@ where
         owner: &Arc<Owner>,
         index: OwnedPart<Owner, dyn RelationIndex<Domain, Codomain>>,
         source: OwnedPart<Owner, Source>,
+        live_root_lookup: Option<LiveRootLookup<Owner, Domain>>,
     ) -> RelationTransaction<Domain, Codomain, Source, Owner> {
         let provider_fully_loaded = index(owner).is_provider_fully_loaded();
         let inner = Inner {
@@ -359,6 +391,7 @@ where
                 owner: Arc::clone(owner),
                 index,
             },
+            faulted_reads: RefCell::new(AHashMap::new()),
             provider_fully_loaded,
         };
         RelationTransaction {
@@ -369,6 +402,7 @@ where
                 owner: Arc::clone(owner),
                 source,
             },
+            live_root_lookup,
         }
     }
 
@@ -379,11 +413,29 @@ where
 
     /// The backing source's version of a tuple this transaction's index does not hold.
     ///
-    /// The backing source keeps only the newest version. If that is newer than this
-    /// transaction's snapshot, the version the snapshot saw, or its absence, is no longer known,
-    /// so the read is a conflict and the transaction must retry on a newer snapshot.
+    /// Performs a sound disk-then-check against the current canonical root: after reading the
+    /// backing source, checks whether `current_root` contains a `Present` or `Tombstone` entry
+    /// with `commit_version > self.tx.snapshot_version`. Because `ActiveTxRegistry` prevents
+    /// eviction/GC of any entry or tombstone newer than `self.tx.snapshot_version`, this catches
+    /// concurrent deletions, updates, and older-timestamp clobber writes.
     fn backing_get(&self, domain: &Domain) -> Result<Option<(Timestamp, Codomain)>, Error> {
-        let Some((ts, value)) = self.backing_source.get(domain)? else {
+        if let Some(cached) = self.index.faulted_reads.borrow().get(domain) {
+            return Ok(cached.as_ref().map(|e| (e.ts, e.value.clone())));
+        }
+        let disk_result = self.backing_source.get(domain)?;
+        if let (Some(owner), Some(lookup)) = (self.backing_source.owner(), self.live_root_lookup)
+            && let Some(commit_version) = lookup(owner, domain)
+            && commit_version > self.tx.snapshot_version
+        {
+            return Err(Error::Conflict(
+                self.make_conflict_info(domain, ConflictType::ConcurrentWrite),
+            ));
+        }
+        let Some((ts, value)) = disk_result else {
+            self.index
+                .faulted_reads
+                .borrow_mut()
+                .insert(domain.clone(), None);
             return Ok(None);
         };
         if ts > self.visible_ts() {
@@ -391,23 +443,45 @@ where
                 self.make_conflict_info(domain, ConflictType::ConcurrentWrite),
             ));
         }
+        self.index.faulted_reads.borrow_mut().insert(
+            domain.clone(),
+            Some(Entry {
+                ts,
+                value: value.clone(),
+            }),
+        );
         Ok(Some((ts, value)))
     }
 
     /// Scan the backing source, with the same rule as `backing_get` for each row whose domain
-    /// the index does not hold. The index's own version of a domain is the snapshot's, so a
-    /// newer row for it is not a conflict; callers take that domain from the index.
+    /// the index does not hold. The index's own version (or tombstone) of a domain is the
+    /// snapshot's, so a newer row for it is not a conflict; callers take that domain from the index.
     fn backing_scan<F>(&self, predicate: &F) -> Result<Vec<(Timestamp, Domain, Codomain)>, Error>
     where
         F: Fn(&Domain, &Codomain) -> bool,
     {
         let rows = self.backing_source.scan(predicate)?;
-        if let Some((_, domain, _)) = rows.iter().find(|(ts, domain, _)| {
-            *ts > self.visible_ts() && self.index.master_entries.index_lookup(domain).is_none()
-        }) {
-            return Err(Error::Conflict(
-                self.make_conflict_info(domain, ConflictType::ConcurrentWrite),
-            ));
+        for (ts, domain, _) in &rows {
+            if !matches!(
+                self.index.master_entries.lookup_state(domain),
+                IndexLookup::NotLoaded
+            ) {
+                continue;
+            }
+            if let (Some(owner), Some(lookup)) =
+                (self.backing_source.owner(), self.live_root_lookup)
+                && let Some(commit_version) = lookup(owner, domain)
+                && commit_version > self.tx.snapshot_version
+            {
+                return Err(Error::Conflict(
+                    self.make_conflict_info(domain, ConflictType::ConcurrentWrite),
+                ));
+            }
+            if *ts > self.visible_ts() {
+                return Err(Error::Conflict(
+                    self.make_conflict_info(domain, ConflictType::ConcurrentWrite),
+                ));
+            }
         }
         Ok(rows)
     }
@@ -418,16 +492,14 @@ where
 
         // Common fast path: this transaction has not mutated anything yet.
         if self.index.local_operations.is_empty() {
-            // If we or upstream has already inserted this domain, we can't insert it again.
-            if self.index.master_entries.index_lookup(&domain).is_some() {
-                return Err(Error::Duplicate);
-            }
-
-            // If provider is fully loaded, a miss in master_entries means it does not exist.
-            if !self.index.provider_fully_loaded {
-                // Not in the index, check the backing source.
-                if self.backing_get(&domain)?.is_some() {
-                    return Err(Error::Duplicate);
+            match self.index.master_entries.lookup_state(&domain) {
+                IndexLookup::Present { .. } => return Err(Error::Duplicate),
+                IndexLookup::Tombstone { .. } => {}
+                IndexLookup::NotLoaded => {
+                    // If provider is fully loaded, a miss in master_entries means it does not exist.
+                    if !self.index.provider_fully_loaded && self.backing_get(&domain)?.is_some() {
+                        return Err(Error::Duplicate);
+                    }
                 }
             }
 
@@ -466,15 +538,14 @@ where
         }
 
         // If we or upstream has already inserted this domain, we can't insert it again.
-        if self.index.master_entries.index_lookup(&domain).is_some() {
-            return Err(Error::Duplicate);
-        }
-
-        // If provider is fully loaded, a miss in master_entries means it does not exist.
-        if !self.index.provider_fully_loaded {
-            // Not in the index, check the backing source.
-            if self.backing_get(&domain)?.is_some() {
-                return Err(Error::Duplicate);
+        match self.index.master_entries.lookup_state(&domain) {
+            IndexLookup::Present { .. } => return Err(Error::Duplicate),
+            IndexLookup::Tombstone { .. } => {}
+            IndexLookup::NotLoaded => {
+                // If provider is fully loaded, a miss in master_entries means it does not exist.
+                if !self.index.provider_fully_loaded && self.backing_get(&domain)?.is_some() {
+                    return Err(Error::Duplicate);
+                }
             }
         }
 
@@ -541,29 +612,31 @@ where
         }
 
         // Is this already in the *master* index?
-        if let Some(entry) = self.index.master_entries.index_lookup(domain) {
-            if entry.ts > visible_ts {
-                // We can't update it, it's too new.
-                return Ok(None);
+        match self.index.master_entries.lookup_state(domain) {
+            IndexLookup::Present { entry, .. } => {
+                if entry.ts > visible_ts {
+                    // We can't update it, it's too new.
+                    return Ok(None);
+                }
+
+                let old_value = entry.value.clone();
+                let read_ts = entry.ts;
+
+                // We need to entry in the ops log which has to be "update" since we're updating.
+                self.index.local_operations.insert(
+                    domain.clone(),
+                    Op {
+                        read_ts,
+                        write_ts,
+                        operation: OpType::Update(value),
+                        guaranteed_unique: false,
+                    },
+                );
+
+                return Ok(Some(old_value));
             }
-
-            let old_value = entry.value.clone();
-            let read_ts = entry.ts;
-
-            // We need to entry in the ops log which has to be "update" since we're updating.
-            self.index.local_operations.insert(
-                domain.clone(),
-                Op {
-                    read_ts,
-                    write_ts,
-                    operation: OpType::Update(value),
-                    guaranteed_unique: false,
-                },
-            );
-
-            // Update local secondary index
-
-            return Ok(Some(old_value));
+            IndexLookup::Tombstone { .. } => return Ok(None),
+            IndexLookup::NotLoaded => {}
         }
 
         // We had nothing in our local index, so let's ask upstream to attempt to pull in an "old"
@@ -641,21 +714,36 @@ where
         }
 
         // Check master entries for existing data
-        if let Some(entry) = self.index.master_entries.index_lookup(&domain) {
-            // Existing entry in master - do update via local operation
-            let old_value = entry.value.clone();
-            self.index.local_operations.insert(
-                domain,
-                Op {
-                    read_ts: entry.ts,
-                    write_ts,
-                    operation: OpType::Update(value),
-                    guaranteed_unique: false,
-                },
-            );
+        match self.index.master_entries.lookup_state(&domain) {
+            IndexLookup::Present { entry, .. } => {
+                // Existing entry in master - do update via local operation
+                let old_value = entry.value.clone();
+                self.index.local_operations.insert(
+                    domain,
+                    Op {
+                        read_ts: entry.ts,
+                        write_ts,
+                        operation: OpType::Update(value),
+                        guaranteed_unique: false,
+                    },
+                );
 
-            // Update local secondary index
-            return Ok(Some(old_value));
+                return Ok(Some(old_value));
+            }
+            IndexLookup::Tombstone { .. } => {
+                // Known deleted at this snapshot - insert without touching backing source.
+                self.index.local_operations.insert(
+                    domain,
+                    Op {
+                        read_ts: write_ts,
+                        write_ts,
+                        operation: OpType::Insert(value),
+                        guaranteed_unique: false,
+                    },
+                );
+                return Ok(None);
+            }
+            IndexLookup::NotLoaded => {}
         }
 
         // If provider not fully loaded, check backing source for existing data
@@ -735,20 +823,37 @@ where
             }
         }
 
-        if let Some(entry) = self.index.master_entries.index_lookup(&domain) {
-            let old_value = entry.value.clone();
-            if let Some(new_value) = f(Some(&entry.value)) {
-                self.index.local_operations.insert(
-                    domain,
-                    Op {
-                        read_ts: entry.ts,
-                        write_ts: self.write_ts(),
-                        operation: OpType::Update(new_value),
-                        guaranteed_unique: false,
-                    },
-                );
+        match self.index.master_entries.lookup_state(&domain) {
+            IndexLookup::Present { entry, .. } => {
+                let old_value = entry.value.clone();
+                if let Some(new_value) = f(Some(&entry.value)) {
+                    self.index.local_operations.insert(
+                        domain,
+                        Op {
+                            read_ts: entry.ts,
+                            write_ts: self.write_ts(),
+                            operation: OpType::Update(new_value),
+                            guaranteed_unique: false,
+                        },
+                    );
+                }
+                return Ok(Some(old_value));
             }
-            return Ok(Some(old_value));
+            IndexLookup::Tombstone { .. } => {
+                if let Some(new_value) = f(None) {
+                    self.index.local_operations.insert(
+                        domain,
+                        Op {
+                            read_ts: self.write_ts(),
+                            write_ts: self.write_ts(),
+                            operation: OpType::Insert(new_value),
+                            guaranteed_unique: false,
+                        },
+                    );
+                }
+                return Ok(None);
+            }
+            IndexLookup::NotLoaded => {}
         }
 
         if !self.index.provider_fully_loaded
@@ -802,8 +907,10 @@ where
             return Ok(!op.operation.is_delete());
         }
 
-        if self.index.master_entries.index_lookup(domain).is_some() {
-            return Ok(true);
+        match self.index.master_entries.lookup_state(domain) {
+            IndexLookup::Present { .. } => return Ok(true),
+            IndexLookup::Tombstone { .. } => return Ok(false),
+            IndexLookup::NotLoaded => {}
         }
 
         if self.index.provider_fully_loaded {
@@ -836,9 +943,13 @@ where
             }
 
             // Check master entries
-            if self.index.master_entries.index_lookup(&domain).is_some() {
-                valid_domains.insert(domain.clone());
-                continue;
+            match self.index.master_entries.lookup_state(&domain) {
+                IndexLookup::Present { .. } => {
+                    valid_domains.insert(domain.clone());
+                    continue;
+                }
+                IndexLookup::Tombstone { .. } => continue,
+                IndexLookup::NotLoaded => {}
             }
 
             // If provider fully loaded, not being in master means it doesn't exist
@@ -900,11 +1011,11 @@ where
     {
         let mut seen = HashSet::new();
         for (_, domain, _) in self.backing_scan(&|_, value| value == codomain)? {
-            let superseded = self
-                .index
-                .master_entries
-                .index_lookup(&domain)
-                .is_some_and(|entry| entry.value != *codomain);
+            let superseded = match self.index.master_entries.lookup_state(&domain) {
+                IndexLookup::Present { entry, .. } => entry.value != *codomain,
+                IndexLookup::Tombstone { .. } => true,
+                IndexLookup::NotLoaded => false,
+            };
             if !superseded
                 && !self.index.local_operations.contains_key(&domain)
                 && seen.insert(domain.clone())
@@ -926,8 +1037,10 @@ where
     pub fn get(&self, domain: &Domain) -> Result<Option<Codomain>, Error> {
         // Fast path: no local mutations means no local-ops lookup needed.
         if self.index.local_operations.is_empty() {
-            if let Some(entry) = self.index.master_entries.index_lookup(domain) {
-                return Ok(Some(entry.value.clone()));
+            match self.index.master_entries.lookup_state(domain) {
+                IndexLookup::Present { entry, .. } => return Ok(Some(entry.value.clone())),
+                IndexLookup::Tombstone { .. } => return Ok(None),
+                IndexLookup::NotLoaded => {}
             }
 
             if self.index.provider_fully_loaded {
@@ -946,8 +1059,10 @@ where
             }
         }
 
-        if let Some(entry) = self.index.master_entries.index_lookup(domain) {
-            return Ok(Some(entry.value.clone()));
+        match self.index.master_entries.lookup_state(domain) {
+            IndexLookup::Present { entry, .. } => return Ok(Some(entry.value.clone())),
+            IndexLookup::Tombstone { .. } => return Ok(None),
+            IndexLookup::NotLoaded => {}
         }
 
         if self.index.provider_fully_loaded {
@@ -967,8 +1082,10 @@ where
     {
         // Fast path: no local mutations means no local-ops lookup needed.
         if self.index.local_operations.is_empty() {
-            if let Some(entry) = self.index.master_entries.index_lookup(domain) {
-                return Ok(Some(f(&entry.value)));
+            match self.index.master_entries.lookup_state(domain) {
+                IndexLookup::Present { entry, .. } => return Ok(Some(f(&entry.value))),
+                IndexLookup::Tombstone { .. } => return Ok(None),
+                IndexLookup::NotLoaded => {}
             }
 
             if self.index.provider_fully_loaded {
@@ -987,8 +1104,10 @@ where
             }
         }
 
-        if let Some(entry) = self.index.master_entries.index_lookup(domain) {
-            return Ok(Some(f(&entry.value)));
+        match self.index.master_entries.lookup_state(domain) {
+            IndexLookup::Present { entry, .. } => return Ok(Some(f(&entry.value))),
+            IndexLookup::Tombstone { .. } => return Ok(None),
+            IndexLookup::NotLoaded => {}
         }
 
         if self.index.provider_fully_loaded {
@@ -1024,21 +1143,25 @@ where
             return Ok(Some(old_value));
         }
 
-        if let Some(entry) = self.index.master_entries.index_lookup(domain) {
-            let old_value = entry.value.clone();
-            // Upstream may or may not have this key to delete, but we'll log the operation anyways.
-            let read_ts = entry.ts;
-            self.index.local_operations.insert(
-                domain.clone(),
-                Op {
-                    read_ts,
-                    write_ts,
-                    operation: OpType::Delete,
-                    guaranteed_unique: false,
-                },
-            );
+        match self.index.master_entries.lookup_state(domain) {
+            IndexLookup::Present { entry, .. } => {
+                let old_value = entry.value.clone();
+                // Upstream may or may not have this key to delete, but we'll log the operation anyways.
+                let read_ts = entry.ts;
+                self.index.local_operations.insert(
+                    domain.clone(),
+                    Op {
+                        read_ts,
+                        write_ts,
+                        operation: OpType::Delete,
+                        guaranteed_unique: false,
+                    },
+                );
 
-            return Ok(Some(old_value));
+                return Ok(Some(old_value));
+            }
+            IndexLookup::Tombstone { .. } => return Ok(None),
+            IndexLookup::NotLoaded => {}
         }
 
         // We had nothing in our local index, so let's ask upstream to attempt to pull in an "old"
@@ -1092,8 +1215,10 @@ where
             // The backing source can lag the master entries, so a domain the master entries
             // hold is taken from them, never from the backing source.
             for (_, domain, value) in self.backing_scan(predicate)? {
-                if self.index.master_entries.index_lookup(&domain).is_none()
-                    && predicate(&domain, &value)
+                if matches!(
+                    self.index.master_entries.lookup_state(&domain),
+                    IndexLookup::NotLoaded
+                ) && predicate(&domain, &value)
                 {
                     results.insert(domain, value);
                 }
@@ -1176,11 +1301,15 @@ where
             }
 
             // Check master entries
-            if let Some(entry) = self.index.master_entries.index_lookup(domain)
-                && entry.ts <= self.visible_ts()
-            {
-                results.insert(domain.clone(), entry.value.clone());
-                continue;
+            match self.index.master_entries.lookup_state(domain) {
+                IndexLookup::Present { entry, .. } => {
+                    if entry.ts <= self.visible_ts() {
+                        results.insert(domain.clone(), entry.value.clone());
+                    }
+                    continue;
+                }
+                IndexLookup::Tombstone { .. } => continue,
+                IndexLookup::NotLoaded => {}
             }
 
             // If provider fully loaded, not being in master means it doesn't exist
@@ -1203,7 +1332,10 @@ where
         // The backing source can lag the master entries, so it fills in only missing domains.
         let provider_data = self.backing_scan(&|_domain, _codomain| true)?;
         for (ts, domain, codomain) in provider_data {
-            if self.index.master_entries.index_lookup(&domain).is_none() {
+            if matches!(
+                self.index.master_entries.lookup_state(&domain),
+                IndexLookup::NotLoaded
+            ) {
                 self.index.master_entries.insert_entry(ts, domain, codomain);
             }
         }
@@ -1218,18 +1350,195 @@ where
         !self.index.local_operations.is_empty()
     }
 
+    pub(crate) fn is_provider_fully_loaded(&self) -> bool {
+        self.index.provider_fully_loaded
+    }
+
+    /// Drain all present entries faulted in from the backing store during this transaction.
+    pub(crate) fn take_faulted_present(&self) -> Vec<(Domain, Entry<Codomain>)> {
+        let mut faulted = self.index.faulted_reads.borrow_mut();
+        if faulted.is_empty() {
+            return Vec::new();
+        }
+        faulted
+            .drain()
+            .filter_map(|(domain, entry)| entry.map(|e| (domain, e)))
+            .collect()
+    }
+
     pub fn working_set(self) -> Result<WorkingSet<Domain, Codomain>, WorldStateError> {
+        let (ws, _) = self.working_set_with_fault_ins()?;
+        Ok(ws)
+    }
+
+    /// Consume this relation transaction into its `WorkingSet` plus any unmutated faulted-in
+    /// entries to fold into the published paged root snapshot.
+    pub(crate) fn working_set_with_fault_ins(
+        self,
+    ) -> Result<WorkingSetWithFaultIns<Domain, Codomain>, WorldStateError> {
         let Inner {
             local_operations,
             master_entries,
+            faulted_reads,
             provider_fully_loaded,
-            ..
         } = self.index;
-        Ok(WorkingSet::new_shared(
-            local_operations.into_map(),
-            master_entries.into_shared(),
-            provider_fully_loaded,
+        let tuples = local_operations.into_map();
+        let base_index = master_entries.into_shared();
+        let faulted_reads = faulted_reads.into_inner();
+        let (base_index, fault_ins): BaseIndexAndFaultIns<Domain, Codomain> =
+            if faulted_reads.is_empty() {
+                (base_index, Vec::new())
+            } else {
+                let mut overlay = AHashMap::new();
+                let mut unmutated_fault_ins = Vec::new();
+                for (domain, entry) in faulted_reads {
+                    let Some(entry) = entry else {
+                        continue;
+                    };
+                    if tuples.contains_key(&domain) {
+                        overlay.insert(domain, entry);
+                    } else {
+                        unmutated_fault_ins.push((domain, entry));
+                    }
+                }
+                let base_index: Arc<dyn RelationIndex<Domain, Codomain>> = if overlay.is_empty() {
+                    base_index
+                } else {
+                    Arc::new(OverlayRelationIndex::new(base_index, overlay))
+                };
+                (base_index, unmutated_fault_ins)
+            };
+        Ok((
+            WorkingSet::new_shared(tuples, base_index, provider_fully_loaded),
+            fault_ins,
         ))
+    }
+}
+
+impl<Owner>
+    RelationTransaction<
+        crate::model::PropertyKey,
+        moor_var::Var,
+        crate::provider::property_value_provider::PropertyValueProvider,
+        Owner,
+    >
+{
+    /// Scan all property values belonging to `obj` using an `Obj` key prefix range scan on the
+    /// backing store (when not fully loaded) merged with `master_entries` and `local_operations`.
+    /// Does not populate `master_entries` or flip `provider_fully_loaded`.
+    pub(crate) fn scan_for_obj(
+        &self,
+        obj: &moor_var::Obj,
+    ) -> Result<Vec<(crate::model::PropertyKey, moor_var::Var)>, Error> {
+        let mut results: HashMap<crate::model::PropertyKey, moor_var::Var> = HashMap::new();
+
+        if !self.index.provider_fully_loaded {
+            for (ts, key, value) in self.backing_source.scan_for_obj(obj)? {
+                if !matches!(
+                    self.index.master_entries.lookup_state(&key),
+                    IndexLookup::NotLoaded
+                ) {
+                    continue;
+                }
+                if let (Some(owner), Some(lookup)) =
+                    (self.backing_source.owner(), self.live_root_lookup)
+                    && let Some(commit_version) = lookup(owner, &key)
+                    && commit_version > self.tx.snapshot_version
+                {
+                    return Err(Error::Conflict(
+                        self.make_conflict_info(&key, ConflictType::ConcurrentWrite),
+                    ));
+                }
+                if ts > self.visible_ts() {
+                    return Err(Error::Conflict(
+                        self.make_conflict_info(&key, ConflictType::ConcurrentWrite),
+                    ));
+                }
+                results.insert(key, value);
+            }
+        }
+
+        for (key, entry) in self.index.master_entries.iter() {
+            if key.obj() == *obj && entry.ts <= self.visible_ts() {
+                results.insert(key.clone(), entry.value.clone());
+            }
+        }
+
+        for (key, op) in self.index.local_operations.iter() {
+            if key.obj() != *obj {
+                continue;
+            }
+            match &op.operation {
+                OpType::Insert(value) | OpType::Update(value) => {
+                    results.insert(key.clone(), value.clone());
+                }
+                OpType::Delete => {
+                    results.remove(key);
+                }
+            }
+        }
+
+        Ok(results.into_iter().collect())
+    }
+
+    /// Stream every visible property value from `snapshot` (when not fully loaded) merged with
+    /// `master_entries` and `local_operations`, without buffering all values or populating
+    /// `master_entries`.
+    pub(crate) fn for_each_streaming<F>(
+        &self,
+        snapshot: Option<&dyn crate::storage::EngineSnapshot>,
+        mut visit: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(&crate::model::PropertyKey, &moor_var::Var),
+    {
+        if !self.index.provider_fully_loaded
+            && let Some(snapshot) = snapshot
+        {
+            self.backing_source
+                .scan_snapshot(snapshot, |ts, key, value| {
+                    if self.index.local_operations.contains_key(&key) {
+                        return Ok(());
+                    }
+                    if !matches!(
+                        self.index.master_entries.lookup_state(&key),
+                        IndexLookup::NotLoaded
+                    ) {
+                        return Ok(());
+                    }
+                    if let (Some(owner), Some(lookup)) =
+                        (self.backing_source.owner(), self.live_root_lookup)
+                        && let Some(commit_version) = lookup(owner, &key)
+                        && commit_version > self.tx.snapshot_version
+                    {
+                        return Err(Error::Conflict(
+                            self.make_conflict_info(&key, ConflictType::ConcurrentWrite),
+                        ));
+                    }
+                    if ts > self.visible_ts() {
+                        return Err(Error::Conflict(
+                            self.make_conflict_info(&key, ConflictType::ConcurrentWrite),
+                        ));
+                    }
+                    visit(&key, &value);
+                    Ok(())
+                })?;
+        }
+
+        for (key, entry) in self.index.master_entries.iter() {
+            if entry.ts <= self.visible_ts() && !self.index.local_operations.contains_key(key) {
+                visit(key, &entry.value);
+            }
+        }
+
+        for (key, op) in self.index.local_operations.iter() {
+            match &op.operation {
+                OpType::Insert(value) | OpType::Update(value) => visit(key, value),
+                OpType::Delete => {}
+            }
+        }
+
+        Ok(())
     }
 }
 

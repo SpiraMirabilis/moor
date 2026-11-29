@@ -13,8 +13,9 @@
 
 //! Private constructors and consuming transitions for write commits.
 
+use super::super::active_tx::ActiveTxGuard;
 use super::super::property_policy::property_can_clobber;
-use super::super::snapshot_planes::SnapshotPlanes;
+use super::super::snapshot_planes::{PagedFaultIns, PublishOutcome, SnapshotPlanes};
 use super::super::{
     Caches, MoorDB, RelationCheckers, RelationWorkingSets, WorkingSets, WorldStateSnapshot,
 };
@@ -38,8 +39,12 @@ struct CommitData<'db> {
     checkers: RelationCheckers,
     caches: Caches,
     bloom: CommitBloom,
+    fault_ins: PagedFaultIns,
     tx_timestamp: Timestamp,
     admission: CommitAdmission,
+    /// Keeps the transaction's snapshot version pinned in `ActiveTxRegistry` until write +
+    /// fault-in publication succeeds or the commit aborts.
+    _active_tx_guard: ActiveTxGuard,
 }
 
 /// Owns a candidate built from `checked_root` and admitted for publication.
@@ -57,6 +62,16 @@ pub(super) struct RebaseRequired<'db> {
     checked_root: Arc<WorldStateSnapshot>,
 }
 
+/// Outcome when `PreparedCommit::try_publish` loses the root CAS.
+#[must_use]
+pub(super) enum PublishRetry<'db> {
+    /// Only `root_generation` changed (intervening eviction, tombstone GC, or fault-in).
+    /// Rebuilt on the newer root without conflict checking or consuming a rebase slot.
+    NonWriteRace(PreparedCommit<'db>),
+    /// `commit_version` changed (another writer published first); rebase required.
+    WriteRace(RebaseRequired<'db>),
+}
+
 /// Publication succeeded; this payload must be submitted to ordered persistence.
 #[must_use]
 pub(super) struct PublishedCommit<'db> {
@@ -64,6 +79,7 @@ pub(super) struct PublishedCommit<'db> {
     working_sets: RelationWorkingSets,
     publication_version: u64,
     tx_timestamp: Timestamp,
+    published_committed_ts: Timestamp,
     admission: CommitAdmission,
 }
 
@@ -73,18 +89,24 @@ pub(super) enum PrepareError {
 }
 
 /// Only a prepared commit can construct this capability. The destination,
-/// expected version, and candidate travel together to the atomic publication code.
+/// expected `(commit_version, root_generation)`, and candidate travel together to atomic publication.
 pub(in crate::engine::moor_db) struct RootPublication<'db> {
     planes: &'db SnapshotPlanes,
-    expected_version: u64,
+    expected_commit_version: u64,
+    expected_root_generation: u64,
     candidate: Arc<WorldStateSnapshot>,
 }
 
 impl<'db> RootPublication<'db> {
     pub(in crate::engine::moor_db) fn into_parts(
         self,
-    ) -> (&'db SnapshotPlanes, u64, Arc<WorldStateSnapshot>) {
-        (self.planes, self.expected_version, self.candidate)
+    ) -> (&'db SnapshotPlanes, u64, u64, Arc<WorldStateSnapshot>) {
+        (
+            self.planes,
+            self.expected_commit_version,
+            self.expected_root_generation,
+            self.candidate,
+        )
     }
 }
 
@@ -104,14 +126,14 @@ impl<'db> PreparedCommit<'db> {
         let tx_timestamp = ws.tx.ts;
         let snapshot_version = ws.tx.snapshot_version;
         let tx_bloom = ws.tx_bloom.clone();
-        let (mut relation_ws, verb_cache, prop_cache, ancestry_cache) =
+        let (mut relation_ws, verb_cache, prop_cache, ancestry_cache, fault_ins, active_tx_guard) =
             ws.extract_relation_working_sets();
 
         let start_time = Instant::now();
 
         // Phase 1: Check conflicts and prepare indexes against current snapshot
         let current_root = db.snapshot_planes.load_root();
-        if snapshot_version != current_root.version
+        if snapshot_version != current_root.commit_version
             && let Err(info) = relation_ws.check_property_policies(&current_root)
         {
             return Err(PrepareError::Conflict(enrich_conflict_info(
@@ -126,7 +148,7 @@ impl<'db> PreparedCommit<'db> {
         // - No commits since our snapshot (existing fast path), OR
         // - The snapshot's cumulative bloom filter covers all commits since
         //   our snapshot, and our keys don't intersect it
-        let skip_conflict_check = snapshot_version == current_root.version
+        let skip_conflict_check = snapshot_version == current_root.commit_version
             || (snapshot_version >= current_root.bloom_since_version
                 && current_root
                     .commit_bloom
@@ -154,14 +176,20 @@ impl<'db> PreparedCommit<'db> {
         let _t = counters
             .timers_hot
             .start(WorldStateTimerOp::CommitApplyPhase);
-        let bloom = checkers.prepare_apply_all(&relation_ws);
+        let next_commit_version = current_root.commit_version + 1;
+        let bloom = checkers.prepare_apply_all(&relation_ws, next_commit_version);
         let combined_caches = Caches {
             verb_resolution_cache: verb_cache.fork(),
             prop_resolution_cache: prop_cache.fork(),
             ancestry_cache: ancestry_cache.fork(),
         };
-        let next_root =
-            checkers.build_snapshot(&current_root, tx_timestamp, combined_caches, bloom.clone());
+        let next_root = checkers.build_snapshot(
+            &current_root,
+            tx_timestamp,
+            combined_caches,
+            bloom.clone(),
+            &fault_ins,
+        );
         drop(_t);
 
         let admission =
@@ -189,8 +217,10 @@ impl<'db> PreparedCommit<'db> {
                     ancestry_cache,
                 },
                 bloom,
+                fault_ins,
                 tx_timestamp,
                 admission,
+                _active_tx_guard: active_tx_guard,
             },
             checked_root: current_root,
             candidate: next_root,
@@ -199,27 +229,56 @@ impl<'db> PreparedCommit<'db> {
 
     // Return the owned working set on CAS loss without allocating a retry box.
     #[allow(clippy::result_large_err)]
-    pub(super) fn try_publish(self) -> Result<PublishedCommit<'db>, RebaseRequired<'db>> {
+    pub(super) fn try_publish(self) -> Result<PublishedCommit<'db>, PublishRetry<'db>> {
         let Self {
             data,
             checked_root,
             candidate,
         } = self;
-        let publication_version = candidate.version;
-        if SnapshotPlanes::try_publish_write_root(RootPublication {
+        let publication_version = candidate.commit_version;
+        let published_committed_ts = candidate.committed_ts;
+        match SnapshotPlanes::try_publish_write_root(RootPublication {
             planes: &data.db.snapshot_planes,
-            expected_version: checked_root.version,
+            expected_commit_version: checked_root.commit_version,
+            expected_root_generation: checked_root.root_generation,
             candidate,
         }) {
-            Ok(PublishedCommit {
-                db: data.db,
-                working_sets: data.working_sets,
-                publication_version,
-                tx_timestamp: data.tx_timestamp,
-                admission: data.admission,
-            })
-        } else {
-            Err(RebaseRequired { data, checked_root })
+            PublishOutcome::Published => {
+                if !data.fault_ins.is_empty() {
+                    data.db.evictor.shared().record_fault_ins(&data.fault_ins);
+                } else {
+                    data.db.evictor.shared().maybe_notify_pressure();
+                }
+                Ok(PublishedCommit {
+                    db: data.db,
+                    working_sets: data.working_sets,
+                    publication_version,
+                    tx_timestamp: data.tx_timestamp,
+                    published_committed_ts,
+                    admission: data.admission,
+                })
+            }
+            PublishOutcome::NonWriteRace(newer_root) => {
+                // Only `root_generation` changed (intervening fault-in, eviction, or GC).
+                // Rebuild directly onto `newer_root` without conflict checking or consuming a rebase slot.
+                let candidate = data.checkers.build_rebased_snapshot(
+                    &data.working_sets,
+                    &newer_root,
+                    data.tx_timestamp,
+                    data.caches.fork(),
+                    &data.bloom,
+                    &data.fault_ins,
+                );
+                Err(PublishRetry::NonWriteRace(PreparedCommit {
+                    data,
+                    checked_root: newer_root,
+                    candidate,
+                }))
+            }
+            PublishOutcome::WriteRace => Err(PublishRetry::WriteRace(RebaseRequired {
+                data,
+                checked_root,
+            })),
         }
     }
 }
@@ -233,8 +292,12 @@ impl<'db> RebaseRequired<'db> {
                 .rebase_check(&data.working_sets, &checked_root, &winner)
         {
             let info = enrich_conflict_info(&winner, info);
-            trace!(checked_version = checked_root.version, winner_version = winner.version,
-                %info, "Transaction found an exact key overlap after CAS loss");
+            trace!(
+                checked_version = checked_root.commit_version,
+                winner_version = winner.commit_version,
+                %info,
+                "Transaction found an exact key overlap after CAS loss"
+            );
             return Err(info);
         }
         let candidate = data.checkers.build_rebased_snapshot(
@@ -243,6 +306,7 @@ impl<'db> RebaseRequired<'db> {
             data.tx_timestamp,
             data.caches.fork(),
             &data.bloom,
+            &data.fault_ins,
         );
         Ok(PreparedCommit {
             data,
@@ -259,6 +323,7 @@ impl PublishedCommit<'_> {
             working_sets,
             publication_version,
             tx_timestamp,
+            published_committed_ts,
             admission,
         } = self;
         let result = CommitResult::Success {
@@ -278,6 +343,11 @@ impl PublishedCommit<'_> {
                 return result;
             }
         };
+        batch.insert_encoded(
+            db.sequences_table,
+            super::super::COMMITTED_TS_KEY,
+            published_committed_ts.0.to_le_bytes().as_slice(),
+        );
         let dirty_sequences = db.sequences.claim_dirty();
         for i in 0_usize..super::super::SEQUENCE_COUNT {
             if dirty_sequences & (1_u16 << i) == 0 {

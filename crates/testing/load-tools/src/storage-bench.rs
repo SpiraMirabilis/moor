@@ -130,6 +130,19 @@ struct Args {
         help = "Number of random snapshot point reads per table"
     )]
     point_reads: usize,
+
+    #[arg(
+        long,
+        help = "Run Phase E Gate 2 paged benchmark (lazy reopen, bounded eviction at --db-cache-mb, cold/warm tx fault-in latency)"
+    )]
+    paged: bool,
+
+    #[arg(
+        long,
+        default_value = "1",
+        help = "Memory budget in MiB for --paged benchmark"
+    )]
+    db_cache_mb: usize,
 }
 
 fn dir_or_file_bytes(path: &Path) -> u64 {
@@ -239,6 +252,139 @@ fn run_point_read_bench(
         );
     }
 
+    Ok(())
+}
+
+fn run_paged_bench(
+    db_path: &Path,
+    args: &Args,
+    storage_paths: &[PathBuf],
+    wizard_obj: Obj,
+    prop_targets: &[(Obj, Symbol)],
+    verb_targets: &[(Obj, Uuid)],
+) -> Result<()> {
+    let t_open = Instant::now();
+    let mut lazy_cfg = DatabaseConfig {
+        lazy_load: Some(true),
+        db_cache_mb: Some(args.db_cache_mb),
+        ..Default::default()
+    };
+    if args.redb_non_durable {
+        lazy_cfg.redb = Some(RedbConfig {
+            durable_commits: Some(false),
+            ..Default::default()
+        });
+    }
+    let (db, fresh) = TxDB::try_open(Some(db_path), lazy_cfg)?;
+    let lazy_open_elapsed = t_open.elapsed();
+    assert!(!fresh);
+    let init_stats = db.paging_stats();
+    println!(
+        "  reopen (lazy, cache={}MiB): {}  cached_props={} cached_verbs={}  disk={}  rss={}",
+        args.db_cache_mb,
+        format_duration(lazy_open_elapsed),
+        init_stats.cached_propvalues,
+        init_stats.cached_verbs,
+        format_mib(total_storage_bytes(storage_paths)),
+        format_rss(),
+    );
+
+    let perms = TaskPermissions::new(wizard_obj, BitEnum::new_with(ObjFlag::Wizard));
+    let mut rng = SmallRng::seed_from_u64(0xface_b00c);
+
+    // Cold fault-in pass under bounded db_cache_mb eviction
+    if !prop_targets.is_empty() {
+        db.evict_all()?;
+        let n = args.point_reads;
+        let mut latencies = Vec::with_capacity(n);
+        let start = Instant::now();
+        for i in 0..n {
+            let (obj, sym) = prop_targets[rng.random_range(0..prop_targets.len())];
+            let t0 = Instant::now();
+            let tx = db.new_world_state()?;
+            let _val = tx.retrieve_property(&perms, &obj, sym)?;
+            let _ = tx.commit()?;
+            latencies.push(t0.elapsed());
+            if (i + 1) % 2000 == 0 {
+                let _ = db.evict_now();
+            }
+        }
+        let elapsed = start.elapsed();
+        let (p50, p95, p99, max) = calculate_percentiles(latencies);
+        let stats = db.paging_stats();
+        println!(
+            "  paged tx prop_read ({n} reads, cache={}MiB): {}  p50={} p95={} p99={} max={}",
+            args.db_cache_mb,
+            format_throughput(n as f64 / elapsed.as_secs_f64()),
+            format_duration(p50),
+            format_duration(p95),
+            format_duration(p99),
+            format_duration(max),
+        );
+        println!(
+            "    paging_stats: loads={} evictions={} reloads={} cached_props={} ({}) cached_verbs={} ({}) rss={}",
+            stats.paged_loads,
+            stats.evictions,
+            stats.reloads,
+            stats.cached_propvalues,
+            format_mib(stats.cached_propvalue_bytes as u64),
+            stats.cached_verbs,
+            format_mib(stats.cached_verb_bytes as u64),
+            format_rss(),
+        );
+    }
+
+    // Pure cold single-pass fault-in latency (after evict_all, distinct keys)
+    if !prop_targets.is_empty() {
+        db.evict_all()?;
+        let n = prop_targets.len().min(args.point_reads);
+        let mut latencies = Vec::with_capacity(n);
+        let start = Instant::now();
+        for &(obj, sym) in prop_targets.iter().take(n) {
+            let t0 = Instant::now();
+            let tx = db.new_world_state()?;
+            let _val = tx.retrieve_property(&perms, &obj, sym)?;
+            let _ = tx.commit()?;
+            latencies.push(t0.elapsed());
+        }
+        let elapsed = start.elapsed();
+        let (p50, p95, p99, max) = calculate_percentiles(latencies);
+        println!(
+            "  paged cold_fault prop  ({n} unique): {}  p50={} p95={} p99={} max={}",
+            format_throughput(n as f64 / elapsed.as_secs_f64()),
+            format_duration(p50),
+            format_duration(p95),
+            format_duration(p99),
+            format_duration(max),
+        );
+    }
+
+    if !verb_targets.is_empty() {
+        db.evict_all()?;
+        let n = verb_targets.len().min(args.point_reads);
+        let mut latencies = Vec::with_capacity(n);
+        let start = Instant::now();
+        for &(obj, uuid) in verb_targets.iter().take(n) {
+            let t0 = Instant::now();
+            let tx = db.new_world_state()?;
+            let (_prog, _vdef) = tx.retrieve_verb(&perms, &obj, uuid)?;
+            let _ = tx.commit()?;
+            latencies.push(t0.elapsed());
+        }
+        let elapsed = start.elapsed();
+        let (p50, p95, p99, max) = calculate_percentiles(latencies);
+        println!(
+            "  paged cold_fault verb  ({n} unique): {}  p50={} p95={} p99={} max={}",
+            format_throughput(n as f64 / elapsed.as_secs_f64()),
+            format_duration(p50),
+            format_duration(p95),
+            format_duration(p99),
+            format_duration(max),
+        );
+    }
+
+    db.audit_consistency()
+        .map_err(|errs| eyre::eyre!("audit_consistency failed: {}", errs.join("; ")))?;
     Ok(())
 }
 
@@ -371,15 +517,21 @@ fn run_textdump_bench(args: &Args, textdump_path: &Path) -> Result<()> {
     let snapshot = db.create_snapshot()?;
     let mut verb_keys = Vec::new();
     let mut prop_keys = Vec::new();
+    let mut prop_targets = Vec::new();
+    let mut wizard_obj = None;
     {
         let mut session = snapshot.begin_export(&[])?;
         while let Some(obj) = session.next_object()? {
+            if wizard_obj.is_none() && obj.flags.contains(ObjFlag::Wizard) {
+                wizard_obj = Some(obj.oid);
+            }
             for v in &obj.verbs {
                 verb_keys.push((obj.oid, v.uuid));
             }
             for p in &obj.properties {
                 if p.value.is_some() {
                     prop_keys.push((obj.oid, p.definition.uuid()));
+                    prop_targets.push((obj.oid, p.definition.name()));
                 }
             }
         }
@@ -393,6 +545,17 @@ fn run_textdump_bench(args: &Args, textdump_path: &Path) -> Result<()> {
 
     run_point_read_bench(&db, &verb_keys, &prop_keys, args.point_reads)?;
     run_export_bench(&db)?;
+    if args.paged {
+        drop(db);
+        run_paged_bench(
+            &db_path,
+            args,
+            &storage_paths,
+            wizard_obj.unwrap_or(SYSTEM_OBJECT),
+            &prop_targets,
+            &verb_keys,
+        )?;
+    }
     Ok(())
 }
 
@@ -642,6 +805,30 @@ fn run_synthetic_bench(args: &Args) -> Result<()> {
 
     // Checkpoint exports
     run_export_bench(&db)?;
+    if args.paged {
+        let mut prop_targets = Vec::new();
+        let snapshot = db.create_snapshot()?;
+        {
+            let mut session = snapshot.begin_export(&[])?;
+            while let Some(obj) = session.next_object()? {
+                for p in &obj.properties {
+                    if p.value.is_some() {
+                        prop_targets.push((obj.oid, p.definition.name()));
+                    }
+                }
+            }
+        }
+        drop(snapshot);
+        drop(db);
+        run_paged_bench(
+            &db_path,
+            args,
+            &storage_paths,
+            SYSTEM_OBJECT,
+            &prop_targets,
+            &verb_keys,
+        )?;
+    }
     Ok(())
 }
 

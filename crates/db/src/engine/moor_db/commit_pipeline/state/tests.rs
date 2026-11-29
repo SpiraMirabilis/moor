@@ -34,7 +34,10 @@ fn prepare<'db>(db: &'db MoorDB, tx: WorldStateTransaction) -> PreparedCommit<'d
 fn lose(prepared: PreparedCommit<'_>) -> RebaseRequired<'_> {
     match prepared.try_publish() {
         Ok(_) => panic!("publication should have lost to an intervening commit"),
-        Err(retry) => retry,
+        Err(PublishRetry::WriteRace(retry)) => retry,
+        Err(PublishRetry::NonWriteRace(_)) => {
+            panic!("expected WriteRace, got NonWriteRace")
+        }
     }
 }
 
@@ -135,13 +138,13 @@ fn repeated_cas_losses_advance_the_checked_root_and_preserve_winner_writes() {
         );
         prepared = retry.rebase().unwrap();
         assert!(Arc::ptr_eq(&prepared.checked_root, &winner));
-        assert_eq!(prepared.candidate.version, winner.version + 1);
+        assert_eq!(prepared.candidate.commit_version, winner.commit_version + 1);
         assert!(Arc::ptr_eq(
             &prepared.candidate.object_flags,
             &winner.object_flags
         ));
     }
-    let expected_version = prepared.candidate.version;
+    let expected_version = prepared.candidate.commit_version;
     let published = publish(prepared);
     assert_eq!(published.publication_version, expected_version);
     assert_eq!(published.tx_timestamp, timestamp);
@@ -227,9 +230,9 @@ fn overlap_after_a_successful_rebase_rejects_and_releases_admission() {
     let mut winner = db.start_transaction();
     winner.set_object_name(&obj, "winner".into()).unwrap();
     success(winner.commit().unwrap());
-    let version = db.snapshot_planes.load_root().version;
+    let version = db.snapshot_planes.load_root().commit_version;
     assert!(lose(prepared).rebase().is_err());
-    assert_eq!(db.snapshot_planes.load_root().version, version);
+    assert_eq!(db.snapshot_planes.load_root().commit_version, version);
     assert_eq!(
         db.start_transaction().get_object_name(&obj).unwrap(),
         "winner"
@@ -252,9 +255,9 @@ fn dropping_an_exhausted_retry_releases_admission_without_publication() {
     let mut winner = db.start_transaction();
     winner.set_object_name(&obj, "winner".into()).unwrap();
     success(winner.commit().unwrap());
-    let version = db.snapshot_planes.load_root().version;
+    let version = db.snapshot_planes.load_root().commit_version;
     drop(lose(prepared));
-    assert_eq!(db.snapshot_planes.load_root().version, version);
+    assert_eq!(db.snapshot_planes.load_root().commit_version, version);
     db.wait_for_persistence().unwrap();
     db.set_commit_queue_policy(Duration::ZERO, Duration::from_millis(10));
     drop(db.batch_writer.hold_all_admission());
@@ -376,7 +379,7 @@ fn rebased_publication_persists_its_version_operations_and_definition_changes() 
     let checked = db.snapshot_planes.load_root();
     let prepared = lose(prepared).rebase().unwrap();
     let published = publish(prepared);
-    assert_eq!(published.publication_version, checked.version + 1);
+    assert_eq!(published.publication_version, checked.commit_version + 1);
     assert_eq!(published.tx_timestamp, timestamp);
     success(published.enqueue_persistence());
     db.wait_for_persistence().unwrap();
@@ -443,4 +446,86 @@ fn rebase_reuses_admission_when_the_queue_has_no_free_permits() {
     drop(reserved);
     db.wait_for_persistence().unwrap();
     drop(db.batch_writer.hold_all_admission());
+}
+
+#[test]
+fn non_write_root_change_from_eviction_returns_non_write_race_and_preserves_eviction() {
+    let mut cfg = DatabaseConfig::for_test();
+    cfg.lazy_load = Some(true);
+    let db = MoorDB::try_open(None, cfg).unwrap().0;
+
+    let mut seed = db.start_transaction();
+    let obj = create_object(&mut seed, "obj");
+    let p1 = seed
+        .define_property(
+            &obj,
+            &obj,
+            Symbol::mk("p1"),
+            &obj,
+            BitEnum::new(),
+            Some(v_int(1)),
+        )
+        .unwrap();
+    let p2 = seed
+        .define_property(
+            &obj,
+            &obj,
+            Symbol::mk("p2"),
+            &obj,
+            BitEnum::new(),
+            Some(v_int(2)),
+        )
+        .unwrap();
+    success(seed.commit().unwrap());
+    db.wait_for_persistence().unwrap();
+
+    // Prepare a write to `p1` against (commit_version = V, root_generation = G).
+    let mut ours = db.start_transaction();
+    ours.set_property(&obj, p1, v_int(10)).unwrap();
+    let prepared = prepare(&db, ours);
+    let checked_commit_v = prepared.checked_root.commit_version;
+    let checked_root_gen = prepared.checked_root.root_generation;
+
+    // Intervening eviction bumps `root_generation` without advancing `commit_version`.
+    let evicted = db.evict_all().unwrap();
+    assert!(evicted >= 1);
+    let after_evict = db.snapshot_planes.load_root();
+    assert_eq!(after_evict.commit_version, checked_commit_v);
+    assert!(after_evict.root_generation > checked_root_gen);
+
+    // `try_publish` MUST return `PublishRetry::NonWriteRace` (not `WriteRace`), and publishing
+    // the rebuilt candidate MUST preserve `p2`'s eviction while committing `p1 = 10` at V + 1.
+    let rebuilt = match prepared.try_publish() {
+        Err(PublishRetry::NonWriteRace(rebuilt)) => rebuilt,
+        Ok(_) => panic!("expected NonWriteRace after intervening eviction"),
+        Err(PublishRetry::WriteRace(_)) => {
+            panic!("eviction must produce NonWriteRace, not WriteRace")
+        }
+    };
+    let published = publish(rebuilt);
+    assert_eq!(published.publication_version, checked_commit_v + 1);
+    success(published.enqueue_persistence());
+    db.wait_for_persistence().unwrap();
+
+    let final_root = db.snapshot_planes.load_root();
+    assert!(matches!(
+        final_root
+            .object_propvalues
+            .lookup_state(&PropertyKey::new(&obj, p2)),
+        crate::tx::IndexLookup::NotLoaded
+    ));
+    assert_eq!(
+        db.start_transaction()
+            .retrieve_property(&obj, p1)
+            .unwrap()
+            .0,
+        Some(v_int(10))
+    );
+    assert_eq!(
+        db.start_transaction()
+            .retrieve_property(&obj, p2)
+            .unwrap()
+            .0,
+        Some(v_int(2))
+    );
 }

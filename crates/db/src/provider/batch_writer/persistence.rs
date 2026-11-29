@@ -22,8 +22,7 @@ pub(super) struct PreparedPersistence<'a> {
     write_ops: Vec<WriteOp>,
     last_version: u64,
     transaction: u64,
-    property_value_changes: Vec<PropertyValueChainChange>,
-    next_property_value_record_version: u64,
+    staged_chains: AHashMap<PropertyKey, Option<PropertyValueChain>>,
     encoding: EncodingStats,
 }
 
@@ -121,9 +120,7 @@ impl<'a> PreparedPersistence<'a> {
         let coalesce = batches.len() > 1;
         let estimated_ops: usize = batches.iter().map(|batch| batch.operations.len()).sum();
         let mut write_ops = CoalescedWriteOps::new(estimated_ops, coalesce);
-        let mut property_value_changes = Vec::new();
         let mut staged_chains: AHashMap<PropertyKey, Option<PropertyValueChain>> = AHashMap::new();
-        let mut staged_record_version = state.next_property_value_record_version;
         let mut last_version = state.next_version;
         let mut last_transaction = 0u64;
         let mut combined_encoding = EncodingStats {
@@ -158,9 +155,6 @@ impl<'a> PreparedPersistence<'a> {
                 combined_encoding.slowest = Some((source, elapsed, bytes));
             }
 
-            let property_value_record_version = staged_record_version;
-            let changes_before = property_value_changes.len();
-
             for op in operations {
                 let EncodedBatchOp { table, op_type } = op;
                 match op_type {
@@ -172,20 +166,44 @@ impl<'a> PreparedPersistence<'a> {
                     }
                     EncodedBatchOpType::PropertyValue(op) => {
                         let EncodedPropertyValueOp { property, mutation } = op;
-                        let previous_chain = match staged_chains.get(&property) {
-                            Some(entry) => entry.as_ref(),
-                            None => state.property_value_chains.get(&property),
+                        // Resolve the property's current chain from staged overlay, writer cache,
+                        // or on-demand prefix scan from the storage engine (lazy startup / cache miss).
+                        let previous_chain: Option<PropertyValueChain> = if let Some(entry) =
+                            staged_chains.get(&property)
+                        {
+                            entry.clone()
+                        } else if let Some(entry) = state.property_value_chains.get(&property) {
+                            entry.clone()
+                        } else {
+                            load_property_value_chain(engine, table, &property).map_err(
+                                    |error| {
+                                        format!(
+                                            "failed to load property-value chain for {property}: {error}"
+                                        )
+                                    },
+                                )?
                         };
+                        let next_record_version = match previous_chain.as_ref() {
+                            Some(chain) => {
+                                chain.last_version().checked_add(1).ok_or_else(|| {
+                                    format!(
+                                        "property-value record version exhausted for {property}"
+                                    )
+                                })?
+                            }
+                            None => 1,
+                        };
+
                         match mutation {
                             EncodedPropertyValueMutation::Replace { record } => {
                                 let key = ByteView::from(
                                     &encode_property_value_record_key(
                                         &property,
-                                        property_value_record_version,
+                                        next_record_version,
                                     )[..],
                                 );
                                 write_ops.push_put(table, key, record, true);
-                                if let Some(chain) = previous_chain {
+                                if let Some(chain) = previous_chain.as_ref() {
                                     for old_version in chain.record_versions() {
                                         let key = ByteView::from(
                                             &encode_property_value_record_key(
@@ -198,25 +216,17 @@ impl<'a> PreparedPersistence<'a> {
                                             PROPERTY_RECORD_KEY_BYTES;
                                     }
                                 }
-                                if coalesce {
-                                    staged_chains.insert(
-                                        property.clone(),
-                                        Some(PropertyValueChain::full(
-                                            property_value_record_version,
-                                        )),
-                                    );
-                                }
-                                property_value_changes.push(PropertyValueChainChange::Reset {
+                                staged_chains.insert(
                                     property,
-                                    full_version: property_value_record_version,
-                                });
+                                    Some(PropertyValueChain::full(next_record_version)),
+                                );
                             }
                             EncodedPropertyValueMutation::AppendList {
                                 record,
                                 payload_bytes,
                                 final_value,
                             } => {
-                                let Some(chain) = previous_chain else {
+                                let Some(mut chain) = previous_chain else {
                                     return Err(format!(
                                         "property-value append for {property} has no complete record"
                                     ));
@@ -255,7 +265,7 @@ impl<'a> PreparedPersistence<'a> {
                                     let key = ByteView::from(
                                         &encode_property_value_record_key(
                                             &property,
-                                            property_value_record_version,
+                                            next_record_version,
                                         )[..],
                                     );
                                     write_ops.push_put(table, key, rollup.record, true);
@@ -270,43 +280,24 @@ impl<'a> PreparedPersistence<'a> {
                                         combined_encoding.encoded_bytes +=
                                             PROPERTY_RECORD_KEY_BYTES;
                                     }
-                                    if coalesce {
-                                        staged_chains.insert(
-                                            property.clone(),
-                                            Some(PropertyValueChain::full(
-                                                property_value_record_version,
-                                            )),
-                                        );
-                                    }
-                                    property_value_changes.push(PropertyValueChainChange::Reset {
+                                    staged_chains.insert(
                                         property,
-                                        full_version: property_value_record_version,
-                                    });
+                                        Some(PropertyValueChain::full(next_record_version)),
+                                    );
                                 } else {
                                     let key = ByteView::from(
                                         &encode_property_value_record_key(
                                             &property,
-                                            property_value_record_version,
+                                            next_record_version,
                                         )[..],
                                     );
                                     write_ops.push_put(table, key, record, true);
-                                    if coalesce {
-                                        let mut updated = chain.clone();
-                                        updated.push_append(
-                                            property_value_record_version,
-                                            payload_bytes,
-                                        );
-                                        staged_chains.insert(property.clone(), Some(updated));
-                                    }
-                                    property_value_changes.push(PropertyValueChainChange::Append {
-                                        property,
-                                        record_version: property_value_record_version,
-                                        payload_bytes,
-                                    });
+                                    chain.push_append(next_record_version, payload_bytes);
+                                    staged_chains.insert(property, Some(chain));
                                 }
                             }
                             EncodedPropertyValueMutation::Delete => {
-                                if let Some(chain) = previous_chain {
+                                if let Some(chain) = previous_chain.as_ref() {
                                     for old_version in chain.record_versions() {
                                         let key = ByteView::from(
                                             &encode_property_value_record_key(
@@ -319,21 +310,11 @@ impl<'a> PreparedPersistence<'a> {
                                             PROPERTY_RECORD_KEY_BYTES;
                                     }
                                 }
-                                if coalesce {
-                                    staged_chains.insert(property.clone(), None);
-                                }
-                                property_value_changes
-                                    .push(PropertyValueChainChange::Delete(property));
+                                staged_chains.insert(property, None);
                             }
                         }
                     }
                 }
-            }
-
-            if property_value_changes.len() > changes_before {
-                staged_record_version = property_value_record_version
-                    .checked_add(1)
-                    .ok_or_else(|| "property-value record version exhausted".to_string())?;
             }
         }
 
@@ -343,8 +324,7 @@ impl<'a> PreparedPersistence<'a> {
             write_ops: write_ops.into_vec(),
             last_version,
             transaction: last_transaction,
-            property_value_changes,
-            next_property_value_record_version: staged_record_version,
+            staged_chains,
             encoding: combined_encoding,
         })
     }
@@ -368,8 +348,7 @@ impl<'a> PreparedPersistence<'a> {
             write_ops,
             last_version,
             transaction,
-            property_value_changes,
-            next_property_value_record_version,
+            staged_chains,
             encoding,
         } = self;
         let op_count = write_ops.len();
@@ -380,33 +359,13 @@ impl<'a> PreparedPersistence<'a> {
         db_counters()
             .timers_rare
             .record_elapsed(WorldStateTimerOp::BatchWriterCommit, commit_elapsed);
-        for change in property_value_changes {
-            match change {
-                PropertyValueChainChange::Reset {
-                    property,
-                    full_version,
-                } => {
-                    state
-                        .property_value_chains
-                        .insert(property, PropertyValueChain::full(full_version));
-                }
-                PropertyValueChainChange::Append {
-                    property,
-                    record_version,
-                    payload_bytes,
-                } => {
-                    state
-                        .property_value_chains
-                        .get_mut(&property)
-                        .expect("validated property-value append chain")
-                        .push_append(record_version, payload_bytes);
-                }
-                PropertyValueChainChange::Delete(property) => {
-                    state.property_value_chains.remove(&property);
-                }
-            }
+        if state.property_value_chains.len() + staged_chains.len() > MAX_PROPERTY_VALUE_CHAIN_CACHE
+        {
+            state.property_value_chains.clear();
         }
-        state.next_property_value_record_version = next_property_value_record_version;
+        for (property, chain) in staged_chains {
+            state.property_value_chains.insert(property, chain);
+        }
 
         if encoding.elapsed > ENCODE_WARNING_DURATION
             && let Some((slowest_target, slowest_encode_elapsed, slowest_encoded_bytes)) =
@@ -512,7 +471,6 @@ mod tests {
         assert!(matches!(result, Err(ref e) if e == "injected storage error"));
         drop(result);
         assert_eq!(state.next_version, 1);
-        assert_eq!(state.next_property_value_record_version, 1);
         assert!(state.property_value_chains.is_empty());
         assert_eq!(completed.load(Ordering::Acquire), 0);
         assert!(barrier.try_recv().is_err());
@@ -530,10 +488,9 @@ mod tests {
         persisted.complete(&completed);
         assert_eq!(completed.load(Ordering::Acquire), 1);
         assert_eq!(state.next_version, 2);
-        assert_eq!(state.next_property_value_record_version, 2);
         assert_eq!(
             state.property_value_chains[&property],
-            PropertyValueChain::full(1)
+            Some(PropertyValueChain::full(1))
         );
         barrier.recv().unwrap().unwrap();
         let snapshot = snapshot.recv().unwrap().unwrap();

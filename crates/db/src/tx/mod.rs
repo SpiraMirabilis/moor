@@ -21,12 +21,12 @@ mod transaction;
 
 pub use check::{CheckRelation, PotentialConflict, ProposedOp};
 pub use commit_bloom::CommitBloom;
-pub use indexes::RelationIndex;
+pub(crate) use indexes::PagedEntryMeta;
+pub use indexes::{Entry, IndexLookup, RelationIndex};
 pub use relation::Relation;
 pub(crate) use resolve::Resolution;
 pub use resolve::{ConflictResolver, FailOnConflict};
-pub(crate) use transaction::OpType;
-pub(crate) use transaction::OwnedPart;
+pub(crate) use transaction::{LiveRootLookup, OpType, OwnedPart};
 pub use transaction::{RelationTransaction, WorkingSet};
 
 use std::fmt::{Debug, Display};

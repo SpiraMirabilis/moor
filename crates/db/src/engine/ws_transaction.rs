@@ -150,6 +150,15 @@ where
 }
 
 impl WorldStateTransaction {
+    /// Record per-object recency for paged eviction with 1-entry transaction-local dedup.
+    #[inline]
+    fn touch_obj(&self, obj: Obj) {
+        if self.last_touched_obj.get() != Some(obj) {
+            self.last_touched_obj.set(Some(obj));
+            self.recency.touch(obj);
+        }
+    }
+
     pub fn object_valid(&self, obj: &Obj) -> Result<bool, WorldStateError> {
         match self.object_flags.has_domain(obj) {
             Ok(is_valid) => Ok(is_valid),
@@ -450,7 +459,18 @@ impl WorldStateTransaction {
             self.set_object_parent(&c, &parent)?;
         }
 
-        let propdefs = self.get_properties(obj)?;
+        let verbdefs = self.get_verbs(obj)?;
+        let ancestors = self.ancestors(obj, true)?;
+        let mut reachable_prop_uuids: HashSet<Uuid> = HashSet::new();
+        for ancestor in ancestors.iter() {
+            for p in self.get_properties(&ancestor)?.iter() {
+                reachable_prop_uuids.insert(p.uuid());
+            }
+        }
+        let stored_propvalues = self
+            .object_propvalues
+            .scan_for_obj(obj)
+            .map_err(|e| database_error(&e, format!("Error scanning property values: {e:?}")))?;
         let mut edit = self.edit(EditScope::Remove {
             objects: vec![*obj],
             removed: vec![*obj],
@@ -483,19 +503,50 @@ impl WorldStateTransaction {
         edit.object_location
             .delete(obj)
             .map_err(|e| database_error(&e, format!("Error deleting object location: {e:?}")))?;
+        edit.object_last_move
+            .delete(obj)
+            .map_err(|e| database_error(&e, format!("Error deleting object last move: {e:?}")))?;
+        if obj.is_anonymous() {
+            edit.anonymous_object_metadata.delete(obj).map_err(|e| {
+                database_error(&e, format!("Error deleting anonymous metadata: {e:?}"))
+            })?;
+        }
         edit.delete_metadata_for_obj(obj)?;
         edit.object_verbdefs
             .delete(obj)
             .map_err(|e| database_error(&e, format!("Error deleting object verbdefs: {e:?}")))?;
+        for v in verbdefs.iter() {
+            edit.object_verbs
+                .delete(&VerbKey::new(obj, v.uuid()))
+                .map_err(|e| database_error(&e, format!("Error deleting verb program: {e:?}")))?;
+        }
 
-        for p in propdefs.iter() {
+        let mut deleted_prop_keys = HashSet::new();
+        for (holder, _) in stored_propvalues {
             edit.object_propvalues
-                .delete(&PropertyKey::new(obj, p.uuid()))
+                .delete(&holder)
                 .map_err(|e| database_error(&e, format!("Error deleting property value: {e:?}")))?;
+            edit.object_propflags
+                .delete(&holder)
+                .map_err(|e| database_error(&e, format!("Error deleting property flags: {e:?}")))?;
+            deleted_prop_keys.insert(holder);
+        }
+        for uuid in reachable_prop_uuids {
+            let holder = PropertyKey::new(obj, uuid);
+            if deleted_prop_keys.insert(holder.clone()) {
+                edit.object_propvalues.delete(&holder).map_err(|e| {
+                    database_error(&e, format!("Error deleting property value: {e:?}"))
+                })?;
+                edit.object_propflags.delete(&holder).map_err(|e| {
+                    database_error(&e, format!("Error deleting property flags: {e:?}"))
+                })?;
+            }
         }
 
         // We may or may not have propdefs yet...
         edit.object_propdefs.delete(obj).ok();
+        drop(edit);
+        self.recency.remove(obj);
 
         Ok(())
     }
@@ -510,7 +561,8 @@ impl WorldStateTransaction {
         // Pre-collect all relationship data to minimize individual queries
         let mut contents_to_move = Vec::new();
         let mut children_to_reparent = Vec::new();
-        let mut properties_to_delete = Vec::new();
+        let mut prop_keys_to_delete: HashSet<PropertyKey> = HashSet::new();
+        let mut verb_keys_to_delete: Vec<VerbKey> = Vec::new();
 
         for obj in objects {
             // Get both contents and children BEFORE making any modifications to avoid
@@ -518,7 +570,8 @@ impl WorldStateTransaction {
             let contents = self.get_object_contents(obj)?;
             let parent = self.get_object_parent(obj)?;
             let children = self.get_object_children(obj)?;
-            let propdefs = self.get_properties(obj)?;
+            let verbdefs = self.get_verbs(obj)?;
+            let ancestors = self.ancestors(obj, true)?;
 
             // Collect contents that need to be moved to NOTHING
             contents_to_move.extend(contents.iter());
@@ -528,9 +581,23 @@ impl WorldStateTransaction {
                 children_to_reparent.push((c, parent));
             }
 
-            // Collect property UUIDs for deletion
-            for p in propdefs.iter() {
-                properties_to_delete.push((*obj, p.uuid()));
+            // Collect verb programs for deletion
+            for v in verbdefs.iter() {
+                verb_keys_to_delete.push(VerbKey::new(obj, v.uuid()));
+            }
+
+            // Collect all local property values (own + inherited overrides) and reachable propflags
+            for (holder, _) in self
+                .object_propvalues
+                .scan_for_obj(obj)
+                .map_err(|e| database_error(&e, format!("Error scanning property values: {e:?}")))?
+            {
+                prop_keys_to_delete.insert(holder);
+            }
+            for ancestor in ancestors.iter() {
+                for p in self.get_properties(&ancestor)?.iter() {
+                    prop_keys_to_delete.insert(PropertyKey::new(obj, p.uuid()));
+                }
             }
         }
 
@@ -580,6 +647,14 @@ impl WorldStateTransaction {
             edit.object_owner
                 .delete(obj)
                 .map_err(|e| database_error(&e, format!("Error deleting object owner: {e:?}")))?;
+            edit.object_last_move.delete(obj).map_err(|e| {
+                database_error(&e, format!("Error deleting object last move: {e:?}"))
+            })?;
+            if obj.is_anonymous() {
+                edit.anonymous_object_metadata.delete(obj).map_err(|e| {
+                    database_error(&e, format!("Error deleting anonymous metadata: {e:?}"))
+                })?;
+            }
             edit.delete_metadata_for_obj(obj)?;
             edit.object_verbdefs.delete(obj).map_err(|e| {
                 database_error(&e, format!("Error deleting object verbdefs: {e:?}"))
@@ -589,11 +664,25 @@ impl WorldStateTransaction {
             edit.object_propdefs.delete(obj).ok();
         }
 
-        // Batch delete property values
-        for (obj, prop_uuid) in properties_to_delete {
+        // Batch delete verb programs
+        for verb_key in verb_keys_to_delete {
+            edit.object_verbs
+                .delete(&verb_key)
+                .map_err(|e| database_error(&e, format!("Error deleting verb program: {e:?}")))?;
+        }
+
+        // Batch delete property values and flags
+        for prop_key in prop_keys_to_delete {
             edit.object_propvalues
-                .delete(&PropertyKey::new(&obj, prop_uuid))
+                .delete(&prop_key)
                 .map_err(|e| database_error(&e, format!("Error deleting property value: {e:?}")))?;
+            edit.object_propflags
+                .delete(&prop_key)
+                .map_err(|e| database_error(&e, format!("Error deleting property flags: {e:?}")))?;
+        }
+        drop(edit);
+        for obj in objects {
+            self.recency.remove(obj);
         }
 
         Ok(())
@@ -892,6 +981,7 @@ impl WorldStateTransaction {
     }
 
     pub fn get_verb_program(&self, obj: &Obj, uuid: Uuid) -> Result<ProgramType, WorldStateError> {
+        self.touch_obj(*obj);
         let r = self
             .object_verbs
             .get(&VerbKey::new(obj, uuid))
@@ -1216,6 +1306,8 @@ impl WorldStateTransaction {
             upsert(edit.object_verbs, VerbKey::new(obj, uuid), program)
                 .map_err(|e| database_error(&e, format!("Error setting verb binary: {e:?}")))?;
         }
+        drop(edit);
+        self.touch_obj(*obj);
         Ok(())
     }
 
@@ -1257,6 +1349,8 @@ impl WorldStateTransaction {
 
         upsert(edit.object_verbs, VerbKey::new(oid, uuid), program)
             .map_err(|e| database_error(&e, format!("Error setting verb binary: {e:?}")))?;
+        drop(edit);
+        self.touch_obj(*oid);
 
         Ok(uuid)
     }
@@ -1495,6 +1589,7 @@ impl WorldStateTransaction {
             return Err(WorldStateError::PropertyTypeMismatch);
         }
         let holder = PropertyKey::new(obj, uuid);
+        self.touch_obj(*obj);
 
         // Set the property value
         self.object_propvalues
@@ -1724,6 +1819,13 @@ impl WorldStateTransaction {
             edit.object_propdefs
                 .update_with(&location, |props| props.with_removed(uuid))
                 .map_err(|e| database_error(&e, format!("Error deleting property: {e:?}")))?;
+            let holder = PropertyKey::new(&location, uuid);
+            edit.object_propvalues
+                .delete(&holder)
+                .map_err(|e| database_error(&e, format!("Error deleting property value: {e:?}")))?;
+            edit.object_propflags
+                .delete(&holder)
+                .map_err(|e| database_error(&e, format!("Error deleting property flags: {e:?}")))?;
             edit.delete_property_metadata_for_holder(&location, uuid)?;
         }
         Ok(())
@@ -1737,6 +1839,7 @@ impl WorldStateTransaction {
         definition: PropDef,
     ) -> Result<moor_common::model::PropertySnapshot, WorldStateError> {
         let holder = PropertyKey::new(obj, definition.uuid());
+        self.touch_obj(*obj);
         let value = self.object_propvalues.get(&holder).map_err(|e| {
             database_error(&e, format!("Error reading local property value: {e:?}"))
         })?;
@@ -1760,6 +1863,7 @@ impl WorldStateTransaction {
         obj: &Obj,
         uuid: Uuid,
     ) -> Result<(Option<Var>, PropPerms), WorldStateError> {
+        self.touch_obj(*obj);
         let r = self
             .object_propvalues
             .get(&PropertyKey::new(obj, uuid))
@@ -1803,6 +1907,7 @@ impl WorldStateTransaction {
                             database_error(&e, format!("Error getting property value: {e:?}"))
                         })?;
                     if let Some(value) = value {
+                        self.touch_obj(search_obj);
                         return Ok((value, perms, true));
                     }
                 }
@@ -1990,6 +2095,7 @@ impl WorldStateTransaction {
                             database_error(&e, format!("Error getting property value: {e:?}"))
                         })?;
                     if let Some(value) = value {
+                        self.touch_obj(search_obj);
                         return Ok((propdef, value, perms, true));
                     }
                 }
@@ -2050,9 +2156,14 @@ impl WorldStateTransaction {
             }
         };
 
-        // Did we have any mutations at all?  If not, just fire and forget the verb cache and
-        // return immediate success.
+        // Did we have any mutations at all? If not, publish any updated resolution caches and/or
+        // paged fault-ins while `_active_tx_guard` is still held, then return immediate success.
         if !self.has_mutations() {
+            let active_tx_guard = self.active_tx_guard;
+            let fault_ins = crate::engine::moor_db::PagedFaultIns {
+                object_propvalues: self.object_propvalues.take_faulted_present(),
+                object_verbs: self.object_verbs.take_faulted_present(),
+            };
             let caches_changed = self
                 .verb_resolution_cache
                 .if_forked()
@@ -2061,16 +2172,16 @@ impl WorldStateTransaction {
                     .prop_resolution_cache
                     .if_forked()
                     .is_some_and(|cache| cache.has_changed());
-            if caches_changed {
-                self.db.commit_read_only(
-                    self.tx.snapshot_version,
-                    Caches {
-                        verb_resolution_cache: self.verb_resolution_cache.into_inner(),
-                        prop_resolution_cache: self.prop_resolution_cache.into_inner(),
-                        ancestry_cache: self.ancestry_cache.into_inner(),
-                    },
-                );
+            if caches_changed || !fault_ins.is_empty() {
+                let caches = caches_changed.then(|| Caches {
+                    verb_resolution_cache: self.verb_resolution_cache.into_inner(),
+                    prop_resolution_cache: self.prop_resolution_cache.into_inner(),
+                    ancestry_cache: self.ancestry_cache.into_inner(),
+                });
+                self.db
+                    .commit_read_only(self.tx.snapshot_version, caches, fault_ins);
             }
+            drop(active_tx_guard);
             let result = CommitResult::Success {
                 mutations_made: false,
                 timestamp: 0, // Read-only transactions don't have meaningful timestamps
@@ -2421,7 +2532,9 @@ impl WorldStateTransaction {
                     let new_holder = VerbKey::new(&new_obj, verb.uuid());
 
                     // Move verb program if it exists
-                    if let Ok(Some(program)) = edit.object_verbs.get(&old_holder) {
+                    if let Some(program) = edit.object_verbs.get(&old_holder).map_err(|e| {
+                        database_error(&e, format!("Error reading old verb program: {e:?}"))
+                    })? {
                         edit.object_verbs.delete(&old_holder).map_err(|e| {
                             database_error(&e, format!("Error deleting old verb program: {e:?}"))
                         })?;
@@ -2478,13 +2591,10 @@ impl WorldStateTransaction {
                 }
             }
 
-            // Move all property values for this object
-            let all_prop_values = edit
-                .object_propvalues
-                .scan(&|holder, _value| &holder.obj() == old_obj)
-                .map_err(|e| {
-                    database_error(&e, format!("Error scanning property values: {e:?}"))
-                })?;
+            // Move all property values for this object via Obj key prefix range scan.
+            let all_prop_values = edit.object_propvalues.scan_for_obj(old_obj).map_err(|e| {
+                database_error(&e, format!("Error scanning property values: {e:?}"))
+            })?;
 
             for (old_holder, value) in all_prop_values {
                 let new_holder = PropertyKey::new(&new_obj, old_holder.uuid());
@@ -2550,20 +2660,20 @@ impl WorldStateTransaction {
     ) -> Result<Vec<(Obj, HashSet<Obj>)>, WorldStateError> {
         let mut reference_map = std::collections::HashMap::new();
 
-        // Scan ALL property values directly - this catches inherited property overrides
-        // that would be missed by only scanning propdefs per object. When a child object
-        // overrides an inherited property, the value is stored in object_propvalues under
-        // the child's obj id, but the propdef only exists on the parent.
-        let all_propvalues = self
-            .object_propvalues
-            .get_all()
-            .map_err(|e| WorldStateError::DatabaseError(e.to_string()))?;
-
-        for (holder, prop_value) in all_propvalues {
-            let obj = holder.obj;
-            let obj_refs = reference_map.entry(obj).or_insert_with(HashSet::new);
-            crate::model::extract_anonymous_refs(&prop_value, obj_refs);
-        }
+        // Stream ALL property values directly without populating the in-memory paged index.
+        // This catches inherited property overrides whose propdef only exists on an ancestor.
+        let storage_snapshot = if self.object_propvalues.is_provider_fully_loaded() {
+            None
+        } else {
+            Some(self.db.snapshot_for_tx(self.tx.snapshot_version)?)
+        };
+        self.object_propvalues
+            .for_each_streaming(storage_snapshot.as_deref(), |holder, prop_value| {
+                let obj = holder.obj;
+                let obj_refs = reference_map.entry(obj).or_insert_with(HashSet::new);
+                crate::model::extract_anonymous_refs(prop_value, obj_refs);
+            })
+            .map_err(|e| database_error(&e, format!("Error scanning property values: {e:?}")))?;
 
         let all_metadata = self
             .entity_metadata

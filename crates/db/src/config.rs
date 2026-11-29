@@ -51,6 +51,18 @@ pub struct DatabaseConfig {
     /// Optional `redb` engine tuning parameters. Ignored when using other engines.
     #[serde(default)]
     pub redb: Option<RedbConfig>,
+    /// Start pageable relations (`object_propvalues`, `object_verbs`) lazily without a full seed
+    /// scan. Automatically enabled when `db_cache_mb` or `db_cache_seconds` is non-zero.
+    #[serde(default)]
+    pub lazy_load: Option<bool>,
+    /// Memory budget in MiB for paged relations (`object_propvalues` and `object_verbs`).
+    /// `None` or `Some(0)` means unbounded unless `db_cache_seconds` is set.
+    #[serde(default)]
+    pub db_cache_mb: Option<usize>,
+    /// Idle eviction time in seconds for paged relations when `db_cache_mb` is unset/zero.
+    /// `None` or `Some(0)` disables idle eviction.
+    #[serde(default)]
+    pub db_cache_seconds: Option<u64>,
     /// Per-table configurations
     pub object_location: Option<TableConfig>,
     /// Unused legacy field kept for YAML configuration compatibility.
@@ -79,6 +91,9 @@ impl Default for DatabaseConfig {
             engine: None,
             sqlite: None,
             redb: None,
+            lazy_load: None,
+            db_cache_mb: None,
+            db_cache_seconds: None,
             object_location: None,
             object_contents: None,
             object_flags: None,
@@ -113,6 +128,14 @@ pub struct TableConfig {
 }
 
 impl DatabaseConfig {
+    /// Whether pageable relations (`object_propvalues` and `object_verbs`) should start lazily.
+    #[must_use]
+    pub fn is_lazy_load(&self) -> bool {
+        self.lazy_load.unwrap_or(false)
+            || self.db_cache_mb.is_some_and(|mb| mb > 0)
+            || self.db_cache_seconds.is_some_and(|secs| secs > 0)
+    }
+
     /// Construct a `DatabaseConfig` for tests, honoring `MOOR_TEST_DB_ENGINE`
     /// (`fjall`, `sqlite`, or `redb`) when set in the environment.
     #[must_use]

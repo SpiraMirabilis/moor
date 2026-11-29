@@ -43,6 +43,8 @@ static DB_COMMIT_QUEUE_WARN_SECONDS: LazyLock<Symbol> =
     LazyLock::new(|| Symbol::mk("db_commit_queue_warn_seconds"));
 static DB_COMMIT_QUEUE_TIMEOUT_SECONDS: LazyLock<Symbol> =
     LazyLock::new(|| Symbol::mk("db_commit_queue_timeout_seconds"));
+static DB_CACHE_MB: LazyLock<Symbol> = LazyLock::new(|| Symbol::mk("db_cache_mb"));
+static DB_CACHE_SECONDS: LazyLock<Symbol> = LazyLock::new(|| Symbol::mk("db_cache_seconds"));
 static ROLLBACK_ON_TASK_LIMIT: LazyLock<Symbol> =
     LazyLock::new(|| Symbol::mk("rollback_on_task_limit"));
 
@@ -182,6 +184,10 @@ impl Scheduler {
             );
             so.db_commit_queue_warn = so.db_commit_queue_timeout;
         }
+        let so_db_cache_mb = load_int_sysprop(&server_options_obj, *DB_CACHE_MB, tx.as_ref())
+            .and_then(|v| usize::try_from(v).ok());
+        let so_db_cache_seconds =
+            load_int_sysprop(&server_options_obj, *DB_CACHE_SECONDS, tx.as_ref());
         if let Some(rollback_on_task_limit) =
             load_bool_sysprop(&server_options_obj, *ROLLBACK_ON_TASK_LIMIT, tx.as_ref())
         {
@@ -218,6 +224,22 @@ impl Scheduler {
             }
         }
         tx.rollback().unwrap();
+
+        let effective_cache_mb =
+            so_db_cache_mb.or_else(|| self.config.database.as_ref().and_then(|d| d.db_cache_mb));
+        let effective_cache_seconds = so_db_cache_seconds.or_else(|| {
+            self.config
+                .database
+                .as_ref()
+                .and_then(|d| d.db_cache_seconds)
+        });
+        if (so_db_cache_mb.is_some() || so_db_cache_seconds.is_some())
+            && let Err(e) = self
+                .database
+                .set_cache_limits(effective_cache_mb, effective_cache_seconds)
+        {
+            warn!("Failed to apply database cache limits from $server_options: {e}");
+        }
 
         self.database
             .set_commit_queue_policy(so.db_commit_queue_warn, so.db_commit_queue_timeout);

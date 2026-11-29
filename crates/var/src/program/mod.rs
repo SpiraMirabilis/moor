@@ -50,6 +50,15 @@ impl ProgramType {
     }
 }
 
+impl crate::ByteSized for ProgramType {
+    fn size_bytes(&self) -> usize {
+        match self {
+            ProgramType::MooR(p) => p.size_bytes(),
+            ProgramType::Native(_) => std::mem::size_of::<Self>(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum DeclType {
     Global,
