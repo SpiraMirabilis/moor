@@ -366,9 +366,7 @@ impl CodegenState {
             }
             StmtNode::Continue { exit: Some(l) } => {
                 let loop_name = self.find_name(l);
-                let loop_info = self
-                    .find_loop(&loop_name)
-                    .expect("invalid loop for break/continue");
+                let loop_info = self.find_loop(&loop_name)?;
                 self.emit(Op::ExitId(loop_info.top_label));
             }
             StmtNode::Expr(e) => {

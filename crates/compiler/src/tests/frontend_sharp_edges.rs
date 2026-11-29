@@ -192,6 +192,20 @@ fn reports_unknown_loop_labels() {
 }
 
 #[test]
+fn continue_with_non_loop_variable_returns_unknown_loop_label() {
+    for (src, expected_label) in [
+        ("for v, k in ({1}) continue k; endfor", "k"),
+        ("x = 1; while (1) continue x; endwhile", "x"),
+    ] {
+        let err = crate::compile(src, CompileOptions::default()).unwrap_err();
+        match err {
+            CompileError::UnknownLoopLabel(_, label) => assert_eq!(label, expected_label),
+            other => panic!("expected UnknownLoopLabel for `{src}`, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn rejects_assignment_to_const_scatter_bindings() {
     let err = parse_program_frontend(
         r#"
