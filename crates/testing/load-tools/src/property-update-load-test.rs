@@ -28,7 +28,7 @@ use std::{
 };
 
 use clap::Parser;
-use clap_derive::Parser;
+use clap_derive::{Parser, ValueEnum};
 #[cfg(target_os = "linux")]
 use micromeasure::{LinuxPerfBackend, MeasurementBackend, MetricValue};
 use moor_common::model::{WorldStateCountOp, WorldStateTimerOp};
@@ -36,7 +36,7 @@ use moor_common::{
     model::{CommitResult, ObjAttrs, ObjFlag, ObjectKind, PropFlag},
     util::{BitEnum, estimated_total_nanos},
 };
-use moor_db::{Database, StorageMaintenanceStats, TxDB, db_counters};
+use moor_db::{Database, DatabaseConfig, EngineKind, StorageMaintenanceStats, TxDB, db_counters};
 use moor_model_checker::bench_common::{
     calculate_percentiles, clear_screen, format_duration, format_throughput, setup_db_path,
     update_spinner,
@@ -45,10 +45,32 @@ use moor_var::{NOTHING, Obj, Symbol, v_int};
 use rand::{RngExt, SeedableRng, rngs::SmallRng, rngs::StdRng, seq::SliceRandom};
 use tracing::info;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum DbEngineArg {
+    Fjall,
+    Sqlite,
+}
+
+impl From<DbEngineArg> for EngineKind {
+    fn from(value: DbEngineArg) -> Self {
+        match value {
+            DbEngineArg::Fjall => EngineKind::Fjall,
+            DbEngineArg::Sqlite => EngineKind::Sqlite,
+        }
+    }
+}
+
 #[derive(Clone, Parser, Debug)]
 struct Args {
     #[arg(long, help = "Database path", default_value = "prop_test_db")]
     db_path: PathBuf,
+
+    #[arg(
+        long,
+        value_enum,
+        help = "Storage engine to use when creating the benchmark database"
+    )]
+    db_engine: Option<DbEngineArg>,
 
     #[arg(long, help = "Min number of concurrent workers", default_value = "1")]
     min_concurrency: usize,
@@ -1234,7 +1256,11 @@ fn main() -> Result<(), eyre::Error> {
     let (db_path, _temp_dir) = setup_db_path(&args.db_path, "prop_test_db")?;
 
     // Create database
-    let (database, _) = TxDB::try_open(Some(&db_path), Default::default()).unwrap();
+    let mut db_config = DatabaseConfig::default();
+    if let Some(engine) = args.db_engine {
+        db_config.engine = Some(engine.into());
+    }
+    let (database, _) = TxDB::try_open(Some(&db_path), db_config).unwrap();
 
     // Setup test database
     info!(
