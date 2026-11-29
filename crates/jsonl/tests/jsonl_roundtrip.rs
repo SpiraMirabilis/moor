@@ -666,6 +666,155 @@ fn header_players_mismatch_with_object_flags_is_rejected() {
     )
     .unwrap_err();
     assert!(matches!(err2, JsonlError::PlayerMismatch(_)), "{err2:?}");
+
+    // Under Substitute, mismatches are repaired and counted as "player_list_repair".
+    let (db3, _dir3) = open_temp_db();
+    let mut loader3 = db3.loader_client().unwrap();
+    let sub_opts = JsonlImportOptions {
+        on_unsupported: UnsupportedPolicy::Substitute,
+        ..Default::default()
+    };
+    let rep = import_jsonl_reader(
+        loader3.as_mut(),
+        Cursor::new(mismatched.as_bytes()),
+        &sub_opts,
+    )
+    .unwrap();
+    assert_eq!(rep.substitutions.get("player_list_repair"), Some(&1));
+    assert!(matches!(
+        loader3.commit().unwrap(),
+        CommitResult::Success { .. }
+    ));
+    db3.wait_for_persistence().unwrap();
+    let snap3 = db3.create_snapshot().unwrap();
+    assert!(
+        snap3
+            .get_object(&Obj::mk_id(1))
+            .unwrap()
+            .flags()
+            .contains(moor_common::model::ObjFlag::User)
+    );
+}
+
+#[test]
+fn invalid_anon_null_roundtrips_and_header_features_anonymous_flag_and_error_payloads() {
+    // 1. {"anon": null} preserves anonymous type, stays invalid (not in DB), compares equal across
+    //    references, and re-exports as {"anon": null}; error_payloads is declared on export.
+    let jsonl = concat!(
+        r#"{"t":"header","format":"moo-jsonl","version":3,"source":{"server":"toaststunt","version":"2.7.0","dialect":"toaststunt"},"features":["anon","error_payloads"],"max_object":0,"players":[]}"#,
+        "\n",
+        r#"{"t":"object","id":{"obj":0},"name":"Sys","flags":["read"],"owner":{"obj":0},"location":{"obj":-1},"parents":[],"verbs":[],"properties":[{"name":"dead_a","owner":{"obj":0},"perms":"rc","value":{"anon":null}},{"name":"dead_b","owner":{"obj":0},"perms":"rc","value":{"anon":null}},{"name":"err_msg","owner":{"obj":0},"perms":"rc","value":{"err":{"name":"E_PERM","msg":"nope"}}}],"overrides":[]}"#,
+        "\n",
+        r#"{"t":"runtime","server":"toaststunt","version":"2.7.0","data":{"tasks":[]}}"#,
+        "\n",
+        r#"{"t":"object","id":{"anon":0},"name":"TaskAnon","flags":[],"owner":{"obj":0},"location":{"obj":-1},"parents":[{"obj":0}],"verbs":[],"properties":[],"overrides":[]}"#,
+        "\n",
+        r#"{"t":"end","objects":2}"#,
+        "\n"
+    );
+    let (db, _dir) = open_temp_db();
+    let mut loader = db.loader_client().unwrap();
+    let opts = JsonlImportOptions {
+        anonymous_objects: true,
+        ..Default::default()
+    };
+    let report =
+        import_jsonl_reader(loader.as_mut(), Cursor::new(jsonl.as_bytes()), &opts).unwrap();
+    assert_eq!(report.objects, 2);
+    assert_eq!(report.anonymous_objects, 1);
+    assert!(matches!(
+        loader.commit().unwrap(),
+        CommitResult::Success { .. }
+    ));
+    db.wait_for_persistence().unwrap();
+
+    let snap = db.create_snapshot().unwrap();
+    let props = snap.get_property_snapshots(&Obj::mk_id(0)).unwrap();
+    let dead_a = props
+        .iter()
+        .find(|p| p.definition.name() == Symbol::mk("dead_a"))
+        .unwrap()
+        .value
+        .as_ref()
+        .unwrap()
+        .as_object()
+        .unwrap();
+    let dead_b = props
+        .iter()
+        .find(|p| p.definition.name() == Symbol::mk("dead_b"))
+        .unwrap()
+        .value
+        .as_ref()
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert!(dead_a.is_anonymous());
+    assert_eq!(dead_a, dead_b);
+    assert!(!db.new_world_state().unwrap().valid(&dead_a).unwrap());
+
+    // Re-export and check header features + {"anon": null} preserved.
+    let mut exported = Vec::new();
+    export_snapshot_to_writer(snap.as_ref(), &mut exported, &JsonlExportOptions::default())
+        .unwrap();
+    let mut reader = JsonlReader::new(Cursor::new(&exported)).unwrap();
+    assert!(
+        reader
+            .header()
+            .features
+            .contains(&"error_payloads".to_string())
+    );
+    assert!(reader.header().features.contains(&"anon".to_string()));
+    let Some(JsonlRecord::Object(exp_sys)) = reader.next_record().unwrap() else {
+        panic!("expected system object");
+    };
+    let exp_dead_a = exp_sys
+        .properties
+        .iter()
+        .find(|p| p.name == "dead_a")
+        .unwrap();
+    assert_eq!(
+        exp_dead_a.value,
+        Some(JsonlValue::Obj(JsonlObjRef::Anon(None)))
+    );
+
+    // 2. {"anon": null} is rejected as an object record id.
+    let bad_id_jsonl = concat!(
+        r#"{"t":"header","format":"moo-jsonl","version":3,"source":{"server":"toaststunt","version":"2.7.0","dialect":"toaststunt"},"features":["anon"],"max_object":0,"players":[]}"#,
+        "\n",
+        r#"{"t":"object","id":{"anon":null},"name":"Bad","flags":[],"owner":{"obj":0},"location":{"obj":-1},"parents":[],"verbs":[],"properties":[],"overrides":[]}"#,
+        "\n",
+        r#"{"t":"end","objects":1}"#,
+        "\n"
+    );
+    let (db_bad, _dir_bad) = open_temp_db();
+    let mut loader_bad = db_bad.loader_client().unwrap();
+    let err = import_jsonl_reader(
+        loader_bad.as_mut(),
+        Cursor::new(bad_id_jsonl.as_bytes()),
+        &opts,
+    )
+    .unwrap_err();
+    assert!(matches!(err, JsonlError::InvalidObjRef(_)), "{err:?}");
+
+    // 3. "anonymous_flag" in header.features is rejected up front under Fail.
+    let anon_flag_header = concat!(
+        r#"{"t":"header","format":"moo-jsonl","version":3,"source":{"server":"toaststunt","version":"2.7.0","dialect":"toaststunt"},"features":["anonymous_flag"],"max_object":0,"players":[]}"#,
+        "\n",
+        r#"{"t":"end","objects":0}"#,
+        "\n"
+    );
+    let (db_hdr, _dir_hdr) = open_temp_db();
+    let mut loader_hdr = db_hdr.loader_client().unwrap();
+    let err = import_jsonl_reader(
+        loader_hdr.as_mut(),
+        Cursor::new(anon_flag_header.as_bytes()),
+        &JsonlImportOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, JsonlError::UnsupportedFeature { ref feature, .. } if feature == "anonymous_flag"),
+        "{err:?}"
+    );
 }
 
 #[test]

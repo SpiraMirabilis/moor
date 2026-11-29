@@ -97,6 +97,7 @@ struct ImportContext<'a> {
     options: &'a JsonlImportOptions,
     verb_compile_options: CompileOptions,
     anon_map: HashMap<u64, Obj>,
+    invalid_anon_obj: Option<Obj>,
     report: JsonlImportReport,
 }
 
@@ -111,6 +112,7 @@ impl<'a> ImportContext<'a> {
             options,
             verb_compile_options,
             anon_map: HashMap::new(),
+            invalid_anon_obj: None,
             report: JsonlImportReport::default(),
         }
     }
@@ -148,6 +150,14 @@ impl<'a> ImportContext<'a> {
                     return Err(JsonlError::UnsupportedFeature {
                         feature: feature.clone(),
                         detail: "anonymous_objects feature is disabled".to_string(),
+                    });
+                }
+                features::ANONYMOUS_FLAG => {
+                    return Err(JsonlError::UnsupportedFeature {
+                        feature: feature.clone(),
+                        detail:
+                            "mooR does not have a per-object 'anonymous' flag (use on_unsupported=substitute)"
+                                .to_string(),
                     });
                 }
                 features::BOOL if !self.options.bool_type => {
@@ -196,11 +206,18 @@ impl<'a> ImportContext<'a> {
                         }
                     };
                 }
-                let mapped = *self
-                    .anon_map
-                    .entry(*local_id)
-                    .or_insert_with(Obj::mk_anonymous_generated);
-                Ok(mapped)
+                match local_id {
+                    Some(id) => {
+                        let mapped = *self
+                            .anon_map
+                            .entry(*id)
+                            .or_insert_with(Obj::mk_anonymous_generated);
+                        Ok(mapped)
+                    }
+                    None => Ok(*self
+                        .invalid_anon_obj
+                        .get_or_insert_with(Obj::mk_anonymous_generated)),
+                }
             }
         }
     }
@@ -646,9 +663,17 @@ pub fn import_jsonl_reader<R: BufRead>(
     let mut header_players = HashSet::with_capacity(header.players.len());
     for player in &header.players {
         if !header_players.insert(player.clone()) {
-            return Err(JsonlError::PlayerMismatch(format!(
-                "duplicate player entry {player} in header.players"
-            )));
+            match options.on_unsupported {
+                UnsupportedPolicy::Fail => {
+                    return Err(JsonlError::PlayerMismatch(format!(
+                        "duplicate player entry {player} in header.players"
+                    )));
+                }
+                UnsupportedPolicy::Substitute => {
+                    warn!(%player, "Ignoring duplicate entry in header.players");
+                    ctx.report.record_substitution("player_list_repair");
+                }
+            }
         }
     }
     let mut flagged_players = HashSet::new();
@@ -658,25 +683,53 @@ pub fn import_jsonl_reader<R: BufRead>(
         }
     }
     if header_players != flagged_players {
-        let mut missing_flag: Vec<String> = header_players
-            .difference(&flagged_players)
-            .map(ToString::to_string)
-            .collect();
-        missing_flag.sort();
-        let mut missing_header: Vec<String> = flagged_players
-            .difference(&header_players)
-            .map(ToString::to_string)
-            .collect();
-        missing_header.sort();
-        return Err(JsonlError::PlayerMismatch(format!(
-            "in header.players without player flag: {missing_flag:?}; with player flag not in header.players: {missing_header:?}"
-        )));
+        match options.on_unsupported {
+            UnsupportedPolicy::Fail => {
+                let mut missing_flag: Vec<String> = header_players
+                    .difference(&flagged_players)
+                    .map(ToString::to_string)
+                    .collect();
+                missing_flag.sort();
+                let mut missing_header: Vec<String> = flagged_players
+                    .difference(&header_players)
+                    .map(ToString::to_string)
+                    .collect();
+                missing_header.sort();
+                return Err(JsonlError::PlayerMismatch(format!(
+                    "in header.players without player flag: {missing_flag:?}; with player flag not in header.players: {missing_header:?}"
+                )));
+            }
+            UnsupportedPolicy::Substitute => {
+                for player in &header_players {
+                    if !seen_ids.contains(player) {
+                        warn!(%player, "Dropping nonexistent object from header.players");
+                        ctx.report.record_substitution("player_list_repair");
+                    } else if !flagged_players.contains(player) {
+                        if let Some(obj) = objects.iter_mut().find(|o| &o.id == player) {
+                            obj.flags.push("player".to_string());
+                        }
+                        warn!(%player, "Adding missing 'player' flag from header.players");
+                        ctx.report.record_substitution("player_list_repair");
+                    }
+                }
+                for flagged in flagged_players.difference(&header_players) {
+                    warn!(%flagged, "Keeping 'player' flag on object missing from header.players");
+                    ctx.report.record_substitution("player_list_repair");
+                }
+            }
+        }
     }
 
     // Pass 1a: Create objects (owners and hierarchy follow once all objects exist).
     let mut resolved_objects: Vec<(Obj, JsonlObject, bool)> = Vec::with_capacity(objects.len());
     for obj in objects {
-        if matches!(obj.id, JsonlObjRef::Anon(_)) && !options.anonymous_objects {
+        if matches!(obj.id, JsonlObjRef::Anon(None)) {
+            return Err(JsonlError::InvalidObjRef(
+                "object record id cannot be invalid anonymous reference {\"anon\": null}"
+                    .to_string(),
+            ));
+        }
+        if matches!(obj.id, JsonlObjRef::Anon(Some(_))) && !options.anonymous_objects {
             match options.on_unsupported {
                 UnsupportedPolicy::Fail => {
                     return Err(JsonlError::UnsupportedFeature {

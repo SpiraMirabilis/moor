@@ -83,7 +83,7 @@ impl ConvertContext {
                 self.next_anon_id += 1;
                 id
             });
-            JsonlObjRef::Anon(id)
+            JsonlObjRef::Anon(Some(id))
         } else if let Some(uu) = obj.uuobjid() {
             self.features.insert(features::UUOBJID);
             JsonlObjRef::UuObj(uu.to_uuid_string())
@@ -141,6 +141,9 @@ impl ConvertContext {
                     Some(v) => Some(Box::new(self.var_to_value(v)?)),
                     None => None,
                 };
+                if msg.is_some() || value.is_some() {
+                    self.features.insert(features::ERROR_PAYLOADS);
+                }
                 Ok(JsonlValue::Err(JsonlErrorValue { name, msg, value }))
             }
             Variant::Binary(bin) => {

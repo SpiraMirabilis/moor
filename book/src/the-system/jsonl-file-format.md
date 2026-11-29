@@ -27,8 +27,11 @@ A `moo-jsonl` v3 file consists of UTF-8 JSON objects, one per line:
 
 1. Exactly one `header` record on the first line.
 2. Zero or more `object` records (one per existing object) and at most one optional `runtime`
-   record, in any order between `header` and `end` (writers such as ToastStunt may emit `runtime`
-   before `object` records or after them).
+   record, in any order between `header` and `end`. The `object` records as a whole must stand alone
+   without depending on `runtime` (every WAIF referenced from any `object` record must have its full
+   definition in some `object` record, and may also appear in `runtime` under the same dump-local
+   `id`). Writers emit regular `object` records before `runtime`, with any task-only anonymous
+   `object` records optionally following `runtime`.
 3. Exactly one `end` record on the final line.
 
 ### Header Record
@@ -53,9 +56,12 @@ A `moo-jsonl` v3 file consists of UTF-8 JSON objects, one per line:
   [Feature Names](#feature-names)).
 - `max_object`: highest allocated numbered object ID (`i32`, `-1` when no numbered objects exist).
 - `players`: ordered list of player `ObjRef`s. On servers where `players()` order is observable
-  (such as ToastStunt), `header.players` determines that order. In both mooR and ToastStunt,
-  `header.players` must contain no duplicates and must match the exact set of objects carrying the
-  `"player"` flag in `object.flags`; any mismatch is an import error.
+  (such as ToastStunt), `header.players` determines that order. Exporters should reconcile any
+  internal divergence so `header.players` is duplicate-free and matches the exact set of objects
+  carrying `"player"` in `object.flags`. Under `on_unsupported = fail`, any duplicate or mismatch is
+  an import error; under `on_unsupported = substitute`, readers repair the mismatch (deduplicating,
+  dropping nonexistent refs, adding missing `"player"` flags, and keeping/appending remaining
+  `"player"` objects in ID order) and count `"player_list_repair"`.
 
 ### Object Record
 
@@ -109,18 +115,22 @@ A `moo-jsonl` v3 file consists of UTF-8 JSON objects, one per line:
 
 #### Object Fields
 
-- `id`: an `ObjRef` (`{"obj": N}`, `{"uuobj": S}`, or `{"anon": N}`).
+- `id`: a live `ObjRef` (`{"obj": N}`, `{"uuobj": S}`, or `{"anon": N}` with `N >= 0`;
+  `{"anon": null}` is invalid as an object record `id`).
 - `name`: UTF-8 string.
 - `flags`: array of zero or more flag names from `"player"`, `"programmer"`, `"wizard"`, `"read"`,
   `"write"`, `"fertile"`, `"anonymous"` (ToastStunt's `FLAG_ANONYMOUS`, controlling whether an
-  object may have anonymous children).
+  object may have anonymous children; declared via header feature `"anonymous_flag"`).
 - `owner`, `location`: `ObjRef`.
 - `parents`: array of parent `ObjRef`s (empty array for parentless objects; multiple entries for
   multi-inheritance servers).
 - `contents`, `children` (optional): arrays of `ObjRef`s acting as ordering hints for `x.contents`
-  and `children(x)`. Writers on servers where those list orders are observable may emit them;
-  readers may apply the ordering or ignore them (mooR omits them on export and ignores them on
-  import).
+  and `children(x)`. `location` and `parents` remain authoritative, with membership following the
+  importing server's rules (for example, ToastStunt excludes anonymous objects from `children(x)`):
+  entries in a hint that do not belong to that derived set (or duplicates) are ignored with a
+  warning, and valid members omitted from the hint are appended in ascending object ID order.
+  Readers on servers that do not preserve list order (such as mooR) omit them on export and ignore
+  them on import.
 - `last_move`: `{"source": ObjRef, "time": i64}` or `null` (or omitted).
 - `metadata`: optional JSON object `{S: Value}` mapping case-preserving, case-insensitive `Symbol`
   keys (no case-colliding keys) to JSONL values.
@@ -150,9 +160,10 @@ A `moo-jsonl` v3 file consists of UTF-8 JSON objects, one per line:
 - `properties` holds definitions owned by this object. `overrides` holds inherited properties where
   this object sets a local `value`, `owner`, `perms`, or `metadata` that differs from the inherited
   baseline:
-  - For an object `O` inheriting property `P` defined on ancestor `D` with propdef
-    `(owner_D, perms_D)`, the inherited baseline is `baseline_perms = perms_D` and
-    `baseline_owner = O.owner` if `perms_D` contains `'c'`, else `owner_D`.
+  - For an object `O` inheriting property `P` defined on ancestor `D` whose own property slot on `D`
+    has `(owner_D, perms_D)` (i.e. `D`'s entry in `properties`), the inherited baseline is
+    `baseline_perms = perms_D` and `baseline_owner = O.owner` if `perms_D` contains `'c'`, else
+    `owner_D`.
   - Writers emit an override iff local `value` is non-clear, `owner != baseline_owner`,
     `perms != baseline_perms`, or local `metadata` is non-empty. Readers initialize inherited slots
     to that same baseline before applying `overrides`.
@@ -174,10 +185,14 @@ A `moo-jsonl` v3 file consists of UTF-8 JSON objects, one per line:
 { "t": "runtime", "server": "toaststunt", "version": "2.7.0", "data": {} }
 ```
 
-May appear at most once anywhere between `header` and `end` (before or after `object` records).
-Opaque to any reader whose server name differs; omitted when exporting for another server. Servers
-that emit both `runtime` and `object` records share the same dump-local `anon` and `waif` ID
-namespaces across both.
+May appear at most once between `header` and `end`. All `object` records as a whole must stand alone
+without depending on `runtime`: every WAIF referenced from any `object` record (including post-
+`runtime` task-only anonymous objects) must have its full definition in some `object` record, and
+may also appear in `runtime` under the same dump-local `id`. Writers emit regular `object` records
+before `runtime` and may emit task-only anonymous `object` records after `runtime`. Opaque to any
+reader whose server name differs; omitted when exporting for another server. Servers that emit both
+`runtime` and `object` records share the same dump-local `anon` and `waif` ID namespaces across
+both.
 
 ### End Record
 
@@ -199,21 +214,21 @@ JSON natives are used where JSON has an unambiguous native representation:
 
 All other MOO values are single-key JSON objects:
 
-| Tag                                                                                                     | Meaning                                                                                                  |
-| ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `{"obj": N}`                                                                                            | Numbered object (`i32`, including `#-1`, `#-2`, `#-3`)                                                   |
-| `{"uuobj": S}`                                                                                          | UUID object (`XXXXXX-XXXXXXXXXX`, 22-bit first group `<= 0x3FFFFF`, 40-bit epoch_ms)                     |
-| `{"anon": N}`                                                                                           | Anonymous object with dump-local non-negative integer ID `N`                                             |
-| `{"float": N}`                                                                                          | Finite IEEE 754 `f64` (always tagged so `1.0` stays a float; readers accept any JSON number)             |
-| `{"err": "E_PERM"}` or `{"err": {"name": S, "msg": S?, "value": V?}}`                                   | Built-in or custom error (custom error names preserve original case)                                     |
-| `{"map": [[k, v], ...]}`                                                                                | MOO map (valid map keys exclude only `list`, `map`, and `none`; `bytes`, `bool`, `anon`, etc. are valid) |
-| `{"bytes": "<base64>"}`                                                                                 | Binary value encoded with RFC 4648 standard base64 (`+`, `/`, `=` padding)                               |
-| `{"sym": S}`                                                                                            | mooR symbol                                                                                              |
-| `{"flyweight": {"delegate": ObjRef, "slots": [[S, V], ...], "contents": [V, ...]}}`                     | mooR flyweight                                                                                           |
-| `{"lambda": {"source": S, "captured": [[[S, V], ...], ...], "self_var": S?}}`                           | mooR lambda closure                                                                                      |
-| `{"waif": {"id": N, "class": ObjRef, "owner": ObjRef, "props": {S: V, ...}}}` or `{"waif": {"ref": N}}` | ToastStunt WAIF definition (name-keyed non-clear local props, dump-local `id`) or shared reference       |
-| `{"color": S}`                                                                                          | ToastStunt-fork colour                                                                                   |
-| `{"none": true}`                                                                                        | No value (`Variant::None`; disallowed as a top-level property value)                                     |
+| Tag                                                                                                     | Meaning                                                                                                     |
+| ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `{"obj": N}`                                                                                            | Numbered object (`i32`, including `#-1`, `#-2`, `#-3`)                                                      |
+| `{"uuobj": S}`                                                                                          | UUID object (`XXXXXX-XXXXXXXXXX`, 22-bit first group `<= 0x3FFFFF`, 40-bit epoch_ms)                        |
+| `{"anon": N}` or `{"anon": null}`                                                                       | Anonymous object with dump-local non-negative integer ID `N`, or invalid/recycled anonymous object (`null`) |
+| `{"float": N}`                                                                                          | Finite IEEE 754 `f64` (always tagged so `1.0` stays a float; readers accept any JSON number)                |
+| `{"err": "E_PERM"}` or `{"err": {"name": S, "msg": S?, "value": V?}}`                                   | Built-in or custom error (custom error names preserve original case)                                        |
+| `{"map": [[k, v], ...]}`                                                                                | MOO map (valid map keys exclude only `list`, `map`, and `none`; `bytes`, `bool`, `anon`, etc. are valid)    |
+| `{"bytes": "<base64>"}`                                                                                 | Binary value encoded with RFC 4648 standard base64 (`+`, `/`, `=` padding)                                  |
+| `{"sym": S}`                                                                                            | mooR symbol                                                                                                 |
+| `{"flyweight": {"delegate": ObjRef, "slots": [[S, V], ...], "contents": [V, ...]}}`                     | mooR flyweight                                                                                              |
+| `{"lambda": {"source": S, "captured": [[[S, V], ...], ...], "self_var": S?}}`                           | mooR lambda closure                                                                                         |
+| `{"waif": {"id": N, "class": ObjRef, "owner": ObjRef, "props": {S: V, ...}}}` or `{"waif": {"ref": N}}` | ToastStunt WAIF definition (name-keyed non-clear local props, dump-local `id`) or shared reference          |
+| `{"color": S}`                                                                                          | ToastStunt-fork colour                                                                                      |
+| `{"none": true}`                                                                                        | No value (`Variant::None`; disallowed as a top-level property value)                                        |
 
 Notes:
 
@@ -228,32 +243,39 @@ Notes:
   under `on_unsupported = substitute`.
 - `{"waif": ...}` uses a dump-local non-negative integer `id` shared across `object` and `runtime`
   records; the first occurrence carries `{id, class, owner, props}` and subsequent references to the
-  same WAIF carry `{"ref": id}`. mooR's importer parses both forms and rejects (`fail`) or
-  substitutes `#-1` (`substitute`).
+  same WAIF carry `{"ref": id}`. Every WAIF referenced by any `object` record must have its full
+  definition in some `object` record (and may also appear in `runtime` under the same `id`, which
+  the writing server's reader unifies as the same WAIF). Keys in `props` omit the leading `:` (e.g.
+  `"foo"` maps to class property `":foo"`). On WAIF-supporting servers, if the WAIF's class has no
+  matching property on import, readers fail under `fail` or drop and count `"waif_unknown_prop"`
+  under `substitute`. mooR's importer parses both forms and rejects (`fail`) or substitutes `#-1`
+  (`substitute`).
 - `{"lambda": ...}` stores `captured` as structured JSONL frames `[[[name, value], ...], ...]` so
   values inside closures (anonymous objects, binaries, custom errors with values) round-trip and
   remap identically to ordinary property values.
 
 ## Feature Names
 
-| Feature                | Meaning                                         |
-| ---------------------- | ----------------------------------------------- |
-| `bool`                 | JSON boolean values                             |
-| `float`                | `{"float": ...}` values                         |
-| `map`                  | `{"map": ...}` values                           |
-| `bytes`                | `{"bytes": ...}` values                         |
-| `symbol`               | `{"sym": ...}` values                           |
-| `flyweight`            | `{"flyweight": ...}` values                     |
-| `lambda`               | `{"lambda": ...}` values                        |
-| `uuobjid`              | `{"uuobj": ...}` object IDs                     |
-| `anon`                 | `{"anon": ...}` anonymous objects               |
-| `custom_errors`        | Non-builtin error names                         |
-| `native_verbs`         | Verbs with `native` bindings                    |
-| `clobber`              | Property `o` (`PropFlag::Clobber`) permission   |
-| `named_preposition`    | mooR `"named/called/known as"` verb preposition |
-| `multiple_inheritance` | Objects with more than one parent               |
-| `waif`                 | `{"waif": ...}` values                          |
-| `color`                | `{"color": ...}` values                         |
+| Feature                | Meaning                                                            |
+| ---------------------- | ------------------------------------------------------------------ |
+| `bool`                 | JSON boolean values                                                |
+| `float`                | `{"float": ...}` values                                            |
+| `map`                  | `{"map": ...}` values                                              |
+| `bytes`                | `{"bytes": ...}` values                                            |
+| `symbol`               | `{"sym": ...}` values                                              |
+| `flyweight`            | `{"flyweight": ...}` values                                        |
+| `lambda`               | `{"lambda": ...}` values                                           |
+| `uuobjid`              | `{"uuobj": ...}` object IDs                                        |
+| `anon`                 | `{"anon": ...}` anonymous objects (including `{"anon": null}`)     |
+| `anonymous_flag`       | Objects carrying `"anonymous"` in `object.flags`                   |
+| `custom_errors`        | Non-builtin error names                                            |
+| `error_payloads`       | `{"err": {"name", "msg", "value"}}` with non-null `msg` or `value` |
+| `native_verbs`         | Verbs with `native` bindings                                       |
+| `clobber`              | Property `o` (`PropFlag::Clobber`) permission                      |
+| `named_preposition`    | mooR `"named/called/known as"` verb preposition                    |
+| `multiple_inheritance` | Objects with more than one parent                                  |
+| `waif`                 | `{"waif": ...}` values                                             |
+| `color`                | `{"color": ...}` values                                            |
 
 ## Reader Policies (`on_unsupported`)
 
@@ -264,7 +286,8 @@ applies the following conversions and reports a summary by kind and count:
 | -------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `waif`                                             | `#-1` (`NOTHING`) everywhere (top-level properties, lists, maps)                                    |
 | `color`                                            | String of the colour name or hex                                                                    |
-| `"anonymous"` object flag                          | Flag is dropped and counted (`object_flag:anonymous`)                                               |
+| `"anonymous"` object flag (`anonymous_flag`)       | Flag is dropped and counted (`object_flag:anonymous`)                                               |
+| `header.players` / `"player"` mismatch             | Repaired by unioning/deduplicating existing players and counted (`player_list_repair`)              |
 | Duplicate / case-colliding map keys                | Last entry in stream order wins; collision is counted (`map_key_collision`)                         |
 | `multiple_inheritance`                             | Extra parents beyond the first are dropped; overrides whose definer becomes unreachable are dropped |
 | `anon` (when `anonymous_objects = false`)          | References become `#-1` (`NOTHING`) and anonymous object records are skipped                        |
