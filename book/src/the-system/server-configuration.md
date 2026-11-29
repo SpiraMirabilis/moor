@@ -262,8 +262,8 @@ and workload settings.
 
 - `<PATH>` (positional argument): Path to the database directory
 - `--db <NAME>` (default: `world.db`): Name of the main database within the directory
-- `--db-engine <ENGINE>`: Storage engine for new main databases (`fjall` or `sqlite`; default:
-  `fjall`). Existing databases are auto-detected on open regardless of `--db-engine`.
+- `--db-engine <ENGINE>`: Storage engine for new main databases (`fjall`, `sqlite`, or `redb`;
+  default: `fjall`). Existing databases are auto-detected on open regardless of `--db-engine`.
 - `--connections-file <PATH>` (default: `connections.db`): Path to connections database (relative to
   data directory if not absolute)
 - `--tasks-db <PATH>` (default: `tasks.db`): Path to persistent tasks database (relative to data
@@ -274,8 +274,8 @@ and workload settings.
 The first positional argument specifies the database directory (typically `moor-data` or similar).
 The daemon stores several databases within this directory by default:
 
-- `world.db/` (Fjall) or `world.db`, `world.db-wal`, `world.db-shm` (SQLite) - The main MOO database
-  (or name specified by `--db`)
+- `world.db/` (Fjall), `world.db` + `world.db-wal` / `world.db-shm` (SQLite), or `world.db` (redb) -
+  The main MOO database (or name specified by `--db`)
 - `connections.db` - Connection state database
 - `tasks.db` - Persistent tasks database
 - `events.db` - Event logging database (if event logging is enabled)
@@ -283,20 +283,21 @@ The daemon stores several databases within this directory by default:
 All database paths can be customized and are relative to the data directory unless specified as
 absolute paths.
 
-### Storage Engine Selection and SQLite Tuning
+### Storage Engine Selection and Tuning
 
-The main world database supports two storage engines:
+The main world database supports three storage engines:
 
 - **`fjall`** (default): Directory-based LSM key-value store (`world.db/`).
 - **`sqlite`**: Single-file SQLite database in WAL mode (`world.db` with `world.db-wal` and
   `world.db-shm` sidecars while open).
+- **`redb`**: Single-file pure-Rust copy-on-write B-tree (`world.db`, no sidecar files).
 
 When opening an existing database, mooR inspects the path on disk and selects the matching engine
-automatically (a regular file with the SQLite header opens with SQLite; a directory opens with
+automatically (SQLite and redb files are identified by their file headers; directories open with
 Fjall). If `database.engine` or `--db-engine` disagrees with an existing database on disk, startup
 fails with an error rather than modifying or overwriting the database.
 
-In YAML, configure the engine and optional SQLite tuning under `database:`:
+In YAML, configure the engine and optional engine-specific tuning under `database:`:
 
 ```yaml
 database:
@@ -305,33 +306,36 @@ database:
     page_size: 4096      # Applied when creating a new SQLite database
     cache_size: -65536   # PRAGMA cache_size (negative = KiB, positive = pages; default -65536)
     mmap_size: 268435456 # PRAGMA mmap_size in bytes (0 disables mmap; default 256 MiB)
+  redb:
+    cache_size_bytes: 67108864 # Page cache size in bytes (default 64 MiB)
+    durable_commits: true      # true = fsync per commit group; false = sync on checkpoint/shutdown
 ```
 
 ### Converting Between Storage Engines
 
-There is no in-place converter between Fjall and SQLite. Convert an existing database by exporting
-to `moo-jsonl` v3 (or objdef) and importing into a new database path with the target engine:
+There is no in-place converter between storage engines. Convert an existing database by exporting to
+`moo-jsonl` v3 (or objdef) and importing into a new database path with the target engine:
 
 ```bash
 # Export existing database to JSONL
 moorc --db-path ./moor-data/world.db --out-jsonl world.jsonl.gz
 
-# Import into a new SQLite database
+# Import into a new SQLite or redb database
 moorc --src-jsonl world.jsonl.gz --db-path ./moor-data/world-sqlite.db --db-engine sqlite
 ```
 
 `moor-emh export --format jsonl` can also export an offline database to JSONL.
 
-### Online Backups and WAL Retention (SQLite)
+### Online Backups and File Locking (SQLite and redb)
 
-Do not copy a live SQLite database with `cp`, `tar`, or `rsync` while `moor` or `moor-daemon` is
-running. Copying `world.db` and `world.db-wal` separately while writers are active can produce a
+Do not copy a live SQLite or redb database file with `cp`, `tar`, or `rsync` while `moor` or
+`moor-daemon` is running. Copying active database files while writers are running can produce a
 corrupt backup. For live backups, use one of:
 
 - In-world `dump_database()` or scheduled `--export` checkpoints (objdef exports).
-- SQLite's online backup command while the server is running:
+- For SQLite, SQLite's online backup command while the server is running:
   `sqlite3 world.db "VACUUM INTO '/path/to/backup.db'"`.
-- Stopping the server cleanly (which checkpoints and truncates the WAL) before copying `world.db`.
+- Stopping the server cleanly (which checkpoints/syncs the store) before copying `world.db`.
 
 While a long-running snapshot export (such as `dump_database()` or a large objdef/JSONL export) is
 active, SQLite holds a read transaction on the snapshot connection. Concurrent writes continue

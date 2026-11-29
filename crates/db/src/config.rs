@@ -26,6 +26,18 @@ pub struct SqliteConfig {
     pub mmap_size: Option<u64>,
 }
 
+/// Configuration options specific to the `redb` storage engine.
+#[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedbConfig {
+    /// In-memory page cache size in bytes (default: 64 MiB).
+    pub cache_size_bytes: Option<usize>,
+    /// Whether each commit syncs immediately (`Durability::Immediate`, default: `true`).
+    /// When `false`, commits use `Durability::None` and `sync()` flushes durably on
+    /// checkpoint/shutdown.
+    pub durable_commits: Option<bool>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatabaseConfig {
@@ -36,6 +48,9 @@ pub struct DatabaseConfig {
     /// Optional SQLite engine tuning parameters. Ignored when using other engines.
     #[serde(default)]
     pub sqlite: Option<SqliteConfig>,
+    /// Optional `redb` engine tuning parameters. Ignored when using other engines.
+    #[serde(default)]
+    pub redb: Option<RedbConfig>,
     /// Per-table configurations
     pub object_location: Option<TableConfig>,
     /// Unused legacy field kept for YAML configuration compatibility.
@@ -63,6 +78,7 @@ impl Default for DatabaseConfig {
         Self {
             engine: None,
             sqlite: None,
+            redb: None,
             object_location: None,
             object_contents: None,
             object_flags: None,
@@ -97,8 +113,8 @@ pub struct TableConfig {
 }
 
 impl DatabaseConfig {
-    /// Construct a `DatabaseConfig` for tests, honoring `MOOR_TEST_DB_ENGINE` (`fjall` or `sqlite`)
-    /// when set in the environment.
+    /// Construct a `DatabaseConfig` for tests, honoring `MOOR_TEST_DB_ENGINE`
+    /// (`fjall`, `sqlite`, or `redb`) when set in the environment.
     #[must_use]
     pub fn for_test() -> Self {
         let mut config = Self::default();
@@ -106,8 +122,9 @@ impl DatabaseConfig {
             match value.to_ascii_lowercase().as_str() {
                 "fjall" => config.engine = Some(EngineKind::Fjall),
                 "sqlite" => config.engine = Some(EngineKind::Sqlite),
+                "redb" => config.engine = Some(EngineKind::Redb),
                 other => panic!(
-                    "Unsupported MOOR_TEST_DB_ENGINE value {other:?}; expected \"fjall\" or \"sqlite\""
+                    "Unsupported MOOR_TEST_DB_ENGINE value {other:?}; expected \"fjall\", \"sqlite\", or \"redb\""
                 ),
             }
         }

@@ -65,6 +65,7 @@ static VERSION_STRING: LazyLock<String> = LazyLock::new(|| {
 enum DbEngineArg {
     Fjall,
     Sqlite,
+    Redb,
 }
 
 impl From<DbEngineArg> for EngineKind {
@@ -72,6 +73,7 @@ impl From<DbEngineArg> for EngineKind {
         match value {
             DbEngineArg::Fjall => EngineKind::Fjall,
             DbEngineArg::Sqlite => EngineKind::Sqlite,
+            DbEngineArg::Redb => EngineKind::Redb,
         }
     }
 }

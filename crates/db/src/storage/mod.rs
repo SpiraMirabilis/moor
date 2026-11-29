@@ -22,6 +22,8 @@
 pub(crate) mod contract_tests;
 #[cfg(feature = "engine-fjall")]
 pub(crate) mod fjall;
+#[cfg(feature = "engine-redb")]
+pub(crate) mod redb;
 #[cfg(feature = "engine-sqlite")]
 pub(crate) mod sqlite;
 
@@ -36,6 +38,7 @@ use std::{
 };
 
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const REDB_HEADER_MAGIC: &[u8; 9] = &[b'r', b'e', b'd', b'b', 0x1A, 0x0A, 0xA9, 0x0D, 0x0A];
 
 /// Selectable on-disk storage engine for the world-state database.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -44,6 +47,7 @@ pub enum EngineKind {
     #[default]
     Fjall,
     Sqlite,
+    Redb,
 }
 
 impl std::fmt::Display for EngineKind {
@@ -51,6 +55,7 @@ impl std::fmt::Display for EngineKind {
         match self {
             Self::Fjall => f.write_str("fjall"),
             Self::Sqlite => f.write_str("sqlite"),
+            Self::Redb => f.write_str("redb"),
         }
     }
 }
@@ -207,6 +212,11 @@ pub(crate) fn detect_engine(path: &Path) -> Result<Option<EngineKind>, DatabaseO
         if read == SQLITE_HEADER_MAGIC.len() && &header == SQLITE_HEADER_MAGIC {
             return Ok(Some(EngineKind::Sqlite));
         }
+        if read >= REDB_HEADER_MAGIC.len()
+            && &header[..REDB_HEADER_MAGIC.len()] == REDB_HEADER_MAGIC
+        {
+            return Ok(Some(EngineKind::Redb));
+        }
         return Err(DatabaseOpenError::Open {
             path: path.to_path_buf(),
             detail: "existing file is not a recognized mooR database".to_string(),
@@ -273,6 +283,21 @@ pub(crate) fn open_engine(
                 })
             }
         }
+        EngineKind::Redb => {
+            #[cfg(feature = "engine-redb")]
+            {
+                let engine = redb::RedbEngine::open(path, config.redb.clone().unwrap_or_default())?;
+                Ok(Arc::new(engine))
+            }
+            #[cfg(not(feature = "engine-redb"))]
+            {
+                Err(DatabaseOpenError::Open {
+                    path: path.to_path_buf(),
+                    detail: "redb storage engine is disabled (compile with feature `engine-redb`)"
+                        .to_string(),
+                })
+            }
+        }
     }
 }
 
@@ -328,6 +353,13 @@ mod tests {
         };
         assert!(err.to_string().contains("sqlite"));
         assert!(err.to_string().contains("fjall"));
+
+        // File with redb magic header detects as Redb
+        let redb_file = dir.path().join("world.redb");
+        let mut redb_bytes = REDB_HEADER_MAGIC.to_vec();
+        redb_bytes.extend_from_slice(b"extra-header-bytes");
+        std::fs::write(&redb_file, redb_bytes).unwrap();
+        assert_eq!(detect_engine(&redb_file).unwrap(), Some(EngineKind::Redb));
 
         // Unrecognized regular file fails cleanly
         let bogus_file = dir.path().join("bogus.bin");
