@@ -36,7 +36,9 @@ use moor_common::{
     model::{CommitResult, ObjAttrs, ObjFlag, ObjectKind, PropFlag},
     util::{BitEnum, estimated_total_nanos},
 };
-use moor_db::{Database, DatabaseConfig, EngineKind, StorageMaintenanceStats, TxDB, db_counters};
+use moor_db::{
+    Database, DatabaseConfig, EngineKind, RedbConfig, StorageMaintenanceStats, TxDB, db_counters,
+};
 use moor_model_checker::bench_common::{
     calculate_percentiles, clear_screen, format_duration, format_throughput, setup_db_path,
     update_spinner,
@@ -49,6 +51,7 @@ use tracing::info;
 enum DbEngineArg {
     Fjall,
     Sqlite,
+    Redb,
 }
 
 impl From<DbEngineArg> for EngineKind {
@@ -56,6 +59,7 @@ impl From<DbEngineArg> for EngineKind {
         match value {
             DbEngineArg::Fjall => EngineKind::Fjall,
             DbEngineArg::Sqlite => EngineKind::Sqlite,
+            DbEngineArg::Redb => EngineKind::Redb,
         }
     }
 }
@@ -71,6 +75,12 @@ struct Args {
         help = "Storage engine to use when creating the benchmark database"
     )]
     db_engine: Option<DbEngineArg>,
+
+    #[arg(
+        long,
+        help = "Disable per-commit fsync in redb (Durability::None; syncs on checkpoint/shutdown)"
+    )]
+    redb_non_durable: bool,
 
     #[arg(long, help = "Min number of concurrent workers", default_value = "1")]
     min_concurrency: usize,
@@ -1259,6 +1269,12 @@ fn main() -> Result<(), eyre::Error> {
     let mut db_config = DatabaseConfig::default();
     if let Some(engine) = args.db_engine {
         db_config.engine = Some(engine.into());
+    }
+    if args.redb_non_durable {
+        db_config.redb = Some(RedbConfig {
+            durable_commits: Some(false),
+            ..Default::default()
+        });
     }
     let (database, _) = TxDB::try_open(Some(&db_path), db_config).unwrap();
 

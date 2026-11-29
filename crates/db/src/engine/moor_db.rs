@@ -1281,7 +1281,7 @@ mod tests {
     #[test]
     fn relation_compaction_only_rotates_selected_relation() {
         let config = DatabaseConfig::for_test();
-        let is_sqlite = config.engine == Some(crate::EngineKind::Sqlite);
+        let supports_compaction = matches!(config.engine, None | Some(crate::EngineKind::Fjall));
         let db = MoorDB::try_open(None, config).unwrap().0;
         let mut tx = db.start_transaction();
         let object = tx
@@ -1303,7 +1303,7 @@ mod tests {
         db.wait_for_persistence().unwrap();
 
         let outcome = db.compact_relations(&[DatabaseRelation::ObjectPropvalues]);
-        if is_sqlite {
+        if !supports_compaction {
             assert!(
                 outcome
                     .unwrap_err()
@@ -1320,7 +1320,7 @@ mod tests {
     #[test]
     fn relation_compaction_returns_one_ordered_result_per_selection() {
         let config = DatabaseConfig::for_test();
-        let is_sqlite = config.engine == Some(crate::EngineKind::Sqlite);
+        let supports_compaction = matches!(config.engine, None | Some(crate::EngineKind::Fjall));
         let db = MoorDB::try_open(None, config).unwrap().0;
         let selected = [
             DatabaseRelation::ObjectPropvalues,
@@ -1328,7 +1328,7 @@ mod tests {
         ];
 
         let outcome = db.compact_relations(&selected);
-        if is_sqlite {
+        if !supports_compaction {
             assert!(
                 outcome
                     .unwrap_err()

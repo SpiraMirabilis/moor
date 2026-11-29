@@ -16,6 +16,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Optional `redb` storage engine (`engine-redb`, enabled by default alongside `engine-fjall` and
+  `engine-sqlite`) for the main world database, selectable via `--db-engine redb` (in `moor`,
+  `moor-daemon`, and `moorc`) or `database.engine: redb` with `database.redb` tuning
+  (`cache_size_bytes`, `durable_commits`). Single-file pure-Rust copy-on-write B-tree with automatic
+  header detection on open.
 - Optional SQLite storage engine (`engine-sqlite`, enabled by default alongside `engine-fjall`) for
   the main world database, selectable via `--db-engine sqlite` (in `moor`, `moor-daemon`, and
   `moorc`) or `database.engine: sqlite` in YAML configuration with `database.sqlite` tuning

@@ -38,7 +38,7 @@ use moor_common::{
     util::BitEnum,
 };
 use moor_compiler::{CompileOptions, compile};
-use moor_db::{Database, DatabaseConfig, EngineKind, TxDB};
+use moor_db::{Database, DatabaseConfig, EngineKind, RedbConfig, TxDB};
 use moor_jsonl::{JsonlExportOptions, export_snapshot_to_path};
 use moor_model_checker::bench_common::{calculate_percentiles, format_duration, format_throughput};
 use moor_objdef::{ObjectDumpOptions, dump_snapshot_object_definitions_with_options};
@@ -51,6 +51,7 @@ use uuid::Uuid;
 enum DbEngineArg {
     Fjall,
     Sqlite,
+    Redb,
 }
 
 impl From<DbEngineArg> for EngineKind {
@@ -58,6 +59,7 @@ impl From<DbEngineArg> for EngineKind {
         match value {
             DbEngineArg::Fjall => EngineKind::Fjall,
             DbEngineArg::Sqlite => EngineKind::Sqlite,
+            DbEngineArg::Redb => EngineKind::Redb,
         }
     }
 }
@@ -69,6 +71,12 @@ impl From<DbEngineArg> for EngineKind {
 struct Args {
     #[arg(long, value_enum, default_value_t = DbEngineArg::Fjall)]
     db_engine: DbEngineArg,
+
+    #[arg(
+        long,
+        help = "Disable per-commit fsync in redb (Durability::None; syncs on checkpoint/shutdown)"
+    )]
+    redb_non_durable: bool,
 
     #[arg(
         long,
@@ -169,9 +177,13 @@ fn format_rss() -> String {
     }
 }
 
-fn db_config(engine: DbEngineArg) -> DatabaseConfig {
+fn db_config(args: &Args) -> DatabaseConfig {
     DatabaseConfig {
-        engine: Some(engine.into()),
+        engine: Some(args.db_engine.into()),
+        redb: args.redb_non_durable.then(|| RedbConfig {
+            durable_commits: Some(false),
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
@@ -293,7 +305,7 @@ fn run_textdump_bench(args: &Args, textdump_path: &Path) -> Result<()> {
     let storage_paths;
     {
         let t0 = Instant::now();
-        let (db, fresh) = TxDB::try_open(Some(&db_path), db_config(args.db_engine))?;
+        let (db, fresh) = TxDB::try_open(Some(&db_path), db_config(args))?;
         assert!(fresh);
         storage_paths = db.storage_paths();
 
@@ -338,7 +350,14 @@ fn run_textdump_bench(args: &Args, textdump_path: &Path) -> Result<()> {
 
     // Reopen to measure eager startup time
     let t_open = Instant::now();
-    let (db, fresh) = TxDB::try_open(Some(&db_path), DatabaseConfig::default())?;
+    let mut reopen_cfg = DatabaseConfig::default();
+    if args.redb_non_durable {
+        reopen_cfg.redb = Some(RedbConfig {
+            durable_commits: Some(false),
+            ..Default::default()
+        });
+    }
+    let (db, fresh) = TxDB::try_open(Some(&db_path), reopen_cfg)?;
     let open_elapsed = t_open.elapsed();
     assert!(!fresh);
     println!(
@@ -407,7 +426,7 @@ fn run_synthetic_bench(args: &Args) -> Result<()> {
     let storage_paths;
     {
         let t0 = Instant::now();
-        let (db, fresh) = TxDB::try_open(Some(&db_path), db_config(args.db_engine))?;
+        let (db, fresh) = TxDB::try_open(Some(&db_path), db_config(args))?;
         assert!(fresh);
         storage_paths = db.storage_paths();
 
@@ -516,7 +535,14 @@ fn run_synthetic_bench(args: &Args) -> Result<()> {
 
     // Reopen (eager startup)
     let t_open = Instant::now();
-    let (db, fresh) = TxDB::try_open(Some(&db_path), DatabaseConfig::default())?;
+    let mut reopen_cfg = DatabaseConfig::default();
+    if args.redb_non_durable {
+        reopen_cfg.redb = Some(RedbConfig {
+            durable_commits: Some(false),
+            ..Default::default()
+        });
+    }
+    let (db, fresh) = TxDB::try_open(Some(&db_path), reopen_cfg)?;
     let open_elapsed = t_open.elapsed();
     assert!(!fresh);
     println!(

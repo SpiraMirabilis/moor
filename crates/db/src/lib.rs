@@ -46,7 +46,7 @@ pub use cache::{ANCESTRY_CACHE_STATS, PROP_CACHE_STATS, VERB_CACHE_STATS};
 pub use cache::{
     ancestry_cache::AncestryCache, prop_cache::PropResolutionCache, verb_cache::VerbResolutionCache,
 };
-pub use config::{DatabaseConfig, SqliteConfig, TableConfig};
+pub use config::{DatabaseConfig, RedbConfig, SqliteConfig, TableConfig};
 pub use model::{
     AnonymousObjectMetadata, BytesHolder, EntityMetadataKey, PropertyKey, StringHolder,
     SystemTimeHolder, UUIDHolder, VerbKey,
