@@ -14,9 +14,9 @@
 //! Ordered background writer for atomic storage transaction batches.
 //!
 //! Published transactions may reach this thread out of order because their CAS
-//! winners enqueue from different task threads. The writer holds only those
-//! out-of-order transactions and commits each contiguous transaction to the
-//! storage engine immediately as its own cross-table write batch.
+//! winners enqueue from different task threads. The writer holds out-of-order
+//! transactions until gaps fill and group-commits contiguous ready transactions
+//! in a single atomic storage batch without waiting when idle.
 
 mod persistence;
 mod workers;
@@ -312,6 +312,8 @@ impl RollupEncoder {
 const RECEIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const ENCODE_QUEUE_CAPACITY: usize = 1000;
 const WRITER_QUEUE_CAPACITY: usize = 64;
+const MAX_GROUP_COMMIT_BATCHES: usize = WRITER_QUEUE_CAPACITY;
+const MAX_GROUP_COMMIT_OPS: usize = 8192;
 const MAX_ENCODER_THREADS: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
@@ -791,13 +793,13 @@ impl BatchWriter {
                         &mut state,
                         completed_version.load(Ordering::Acquire),
                     )?;
-                    Self::persist_ready(
-                        engine.as_ref(),
-                        &mut state,
-                        &completed_version,
-                        &rollup_encoder,
-                    )?;
                 }
+                Self::persist_ready(
+                    engine.as_ref(),
+                    &mut state,
+                    &completed_version,
+                    &rollup_encoder,
+                )?;
 
                 if !state.waiting_batches.is_empty() {
                     let error = format!(
@@ -825,6 +827,23 @@ impl BatchWriter {
                         &mut state,
                         completed_version.load(Ordering::Acquire),
                     )?;
+                    // Drain any already-buffered messages without blocking so contiguous ready
+                    // batches can share one atomic storage commit under write pressure.
+                    let mut drained = 1usize;
+                    while drained < MAX_GROUP_COMMIT_BATCHES {
+                        match receiver.try_recv() {
+                            Ok(msg) => {
+                                Self::handle_message(
+                                    engine.as_ref(),
+                                    msg,
+                                    &mut state,
+                                    completed_version.load(Ordering::Acquire),
+                                )?;
+                                drained += 1;
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     Self::persist_ready(
                         engine.as_ref(),
                         &mut state,
@@ -883,15 +902,45 @@ impl BatchWriter {
         completed_version: &AtomicU64,
         rollup_encoder: &RollupEncoder,
     ) -> Result<(), String> {
-        while let Some(batch) = state.waiting_batches.remove(&state.next_version) {
-            let batch = match batch {
-                Ok(batch) => batch,
-                Err(error) => {
-                    Self::fail_waiters(state, &error);
-                    return Err(error);
+        loop {
+            let mut group = Vec::new();
+            let mut group_ops = 0usize;
+            let mut cursor = state.next_version;
+
+            while group.len() < MAX_GROUP_COMMIT_BATCHES {
+                match state.waiting_batches.get(&cursor) {
+                    Some(Ok(_)) => {
+                        let Ok(batch) = state.waiting_batches.remove(&cursor).unwrap() else {
+                            unreachable!("checked Ok above");
+                        };
+                        group_ops += batch.operations.len();
+                        group.push(batch);
+                        cursor += 1;
+                        if group_ops >= MAX_GROUP_COMMIT_OPS {
+                            break;
+                        }
+                    }
+                    Some(Err(_)) => {
+                        if group.is_empty() {
+                            let Err(error) = state.waiting_batches.remove(&cursor).unwrap() else {
+                                unreachable!("checked Err above");
+                            };
+                            Self::fail_waiters(state, &error);
+                            return Err(error);
+                        }
+                        // Commit the valid prefix first so completed_version reflects every
+                        // contiguous valid transaction before reporting the encoding error.
+                        break;
+                    }
+                    None => break,
                 }
-            };
-            let result = PreparedPersistence::prepare(engine, batch, state, rollup_encoder)
+            }
+
+            if group.is_empty() {
+                return Ok(());
+            }
+
+            let result = PreparedPersistence::prepare_group(engine, group, state, rollup_encoder)
                 .and_then(PreparedPersistence::commit)
                 .map(|persisted| persisted.complete(completed_version));
             if let Err(error) = result {
@@ -899,7 +948,6 @@ impl BatchWriter {
                 return Err(error);
             }
         }
-        Ok(())
     }
 
     fn encode_batch(batch: CommitBatch, encoder: &mut BatchEncoder) -> EncodedBatchResult {
@@ -1517,7 +1565,7 @@ mod tests {
     }
 
     #[test]
-    fn separate_transactions_use_separate_storage_batches() {
+    fn sequential_transactions_commit_without_waiting_and_ready_batches_group_commit() {
         let (_tempdir, inner) = test_engine();
         let commits = Arc::new(AtomicUsize::new(0));
         let engine: Arc<dyn StorageEngine> = Arc::new(CountingEngine {
@@ -1529,15 +1577,156 @@ mod tests {
             .unwrap();
         let writer = BatchWriter::new(engine);
 
+        // Two transactions separated by a barrier commit immediately without waiting for a group.
         write(&writer, encoded_batch(1, table, b"key", b"first")).unwrap();
+        writer.wait_for_version(1).unwrap();
+        assert_eq!(commits.load(Ordering::Acquire), 1);
+
         write(&writer, encoded_batch(2, table, b"key", b"second")).unwrap();
         let snapshot = writer.snapshot(2, Duration::from_secs(1)).unwrap();
-
         assert_eq!(commits.load(Ordering::Acquire), 2);
         assert_eq!(
             snapshot.get(table, b"key").unwrap().as_deref(),
             Some(&b"second"[..])
         );
+
+        // Out-of-order batches 4 and 5 wait until 3 arrives, then all three commit cleanly.
+        write(&writer, encoded_batch(5, table, b"key", b"fifth")).unwrap();
+        write(&writer, encoded_batch(4, table, b"key", b"fourth")).unwrap();
+        write(&writer, encoded_batch(3, table, b"key", b"third")).unwrap();
+        let snapshot = writer.snapshot(5, Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            snapshot.get(table, b"key").unwrap().as_deref(),
+            Some(&b"fifth"[..])
+        );
+        assert!(commits.load(Ordering::Acquire) <= 5);
+        writer.stop().unwrap();
+    }
+
+    #[test]
+    fn group_commit_coalesces_duplicate_keys_and_property_value_chains() {
+        let (_tempdir, inner) = test_engine();
+        let commits = Arc::new(AtomicUsize::new(0));
+        let engine: Arc<dyn StorageEngine> = Arc::new(CountingEngine {
+            inner,
+            commits: commits.clone(),
+        });
+        let kv_table = engine
+            .open_table("values", &TableConfig::default())
+            .unwrap();
+        let prop_table = engine
+            .open_table("object_propvalues", &TableConfig::default())
+            .unwrap();
+        let property = PropertyKey::new(&Obj::mk_id(7), Uuid::from_u128(99));
+        let mut state = WriterState::new(AHashMap::new(), PROPERTY_VALUE_CHAIN_LIMITS);
+        let mut encoder = BatchEncoder::new();
+        let (rollup_tx, _rollup_rx) = flume::bounded(1);
+        let rollup = RollupEncoder { sender: rollup_tx };
+        let completed = AtomicU64::new(0);
+
+        // Seed version 1 so version 1's property record exists on disk before the group.
+        let seed_prop = property_batch(
+            1,
+            prop_table,
+            &property,
+            PreparedPropertyValueMutation::Replace {
+                value: v_list(&[v_int(1)]),
+            },
+        );
+        state
+            .add_batch(BatchWriter::encode_batch(seed_prop, &mut encoder))
+            .unwrap();
+        BatchWriter::persist_ready(engine.as_ref(), &mut state, &completed, &rollup).unwrap();
+        assert_eq!(commits.load(Ordering::Acquire), 1);
+        assert_eq!(completed.load(Ordering::Acquire), 1);
+
+        // Queue versions 2..=5 together:
+        // - v2: kv("k") = "v2", prop AppendList([2]) (record_version 2)
+        // - v3: kv("k") = "v3", prop Replace([10]) (record_version 3, eliding fresh v2 and deleting v1)
+        // - v4: kv("k") deleted, prop AppendList([20]) (record_version 4)
+        // - v5: kv("k") = "v5"
+        let mut b2 = property_batch(
+            2,
+            prop_table,
+            &property,
+            PreparedPropertyValueMutation::AppendList {
+                suffix: List::mk_list(&[v_int(2)]),
+                final_value: v_list(&[v_int(1), v_int(2)]),
+            },
+        );
+        b2.insert_encoded(kv_table, b"k".to_vec(), b"v2".to_vec());
+
+        let mut b3 = property_batch(
+            3,
+            prop_table,
+            &property,
+            PreparedPropertyValueMutation::Replace {
+                value: v_list(&[v_int(10)]),
+            },
+        );
+        b3.insert_encoded(kv_table, b"k".to_vec(), b"v3".to_vec());
+
+        let mut b4 = property_batch(
+            4,
+            prop_table,
+            &property,
+            PreparedPropertyValueMutation::AppendList {
+                suffix: List::mk_list(&[v_int(20)]),
+                final_value: v_list(&[v_int(10), v_int(20)]),
+            },
+        );
+        b4.operations.push(BatchOp {
+            table: kv_table,
+            op_type: BatchOpType::Delete {
+                key: ByteView::from(&b"k"[..]),
+            },
+            source: BatchOpSource::Internal("test delete"),
+        });
+
+        let b5 = encoded_batch(5, kv_table, b"k", b"v5");
+
+        for batch in [b2, b3, b4, b5] {
+            state
+                .add_batch(BatchWriter::encode_batch(batch, &mut encoder))
+                .unwrap();
+        }
+
+        BatchWriter::persist_ready(engine.as_ref(), &mut state, &completed, &rollup).unwrap();
+        // All four contiguous versions committed in a single storage commit!
+        assert_eq!(commits.load(Ordering::Acquire), 2);
+        assert_eq!(completed.load(Ordering::Acquire), 5);
+        assert_eq!(state.next_version, 6);
+        assert_eq!(
+            engine.get(kv_table, b"k").unwrap().as_deref(),
+            Some(&b"v5"[..])
+        );
+        // Old record v1 and superseded in-group record v2 must not exist on disk.
+        assert!(
+            engine
+                .get(prop_table, &encode_property_value_record_key(&property, 1))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            engine
+                .get(prop_table, &encode_property_value_record_key(&property, 2))
+                .unwrap()
+                .is_none()
+        );
+        // Surviving records v3 (full [10]) and v4 (append [20]) reconstruct [10, 20].
+        let r3 = engine
+            .get(prop_table, &encode_property_value_record_key(&property, 3))
+            .unwrap()
+            .expect("v3 full record");
+        let r4 = engine
+            .get(prop_table, &encode_property_value_record_key(&property, 4))
+            .unwrap()
+            .expect("v4 append record");
+        let mut reconstructor = PropertyValueReconstructor::new(PROPERTY_VALUE_CHAIN_LIMITS);
+        reconstructor.push(3, &r3).unwrap();
+        reconstructor.push(4, &r4).unwrap();
+        let reconstructed = reconstructor.finish().unwrap();
+        assert_eq!(reconstructed.value, v_list(&[v_int(10), v_int(20)]));
     }
 
     #[test]
