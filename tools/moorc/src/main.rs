@@ -28,7 +28,7 @@ use moor_common::{
     util::BitEnum,
 };
 use moor_compiler::emit_compile_error;
-use moor_db::{Database, DatabaseConfig, TxDB};
+use moor_db::{Database, DatabaseConfig, EngineKind, TxDB};
 use moor_jsonl::{
     JsonlExportOptions, JsonlImportOptions, TextdumpToJsonlOptions, UnsupportedPolicy,
     convert_textdump_to_jsonl_path, export_snapshot_to_path, import_jsonl_path,
@@ -61,6 +61,21 @@ static VERSION_STRING: LazyLock<String> = LazyLock::new(|| {
         moor_common::build::short_commit()
     )
 });
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum DbEngineArg {
+    Fjall,
+    Sqlite,
+}
+
+impl From<DbEngineArg> for EngineKind {
+    fn from(value: DbEngineArg) -> Self {
+        match value {
+            DbEngineArg::Fjall => EngineKind::Fjall,
+            DbEngineArg::Sqlite => EngineKind::Sqlite,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 enum JsonlUnsupportedArg {
     #[default]
@@ -207,9 +222,17 @@ pub struct Args {
 
     #[clap(
         long,
-        help = "Path to database directory (if not specified, uses a temporary directory)"
+        help = "Path to database file or directory (if not specified, uses a temporary database)"
     )]
     db_path: Option<PathBuf>,
+
+    #[clap(
+        long,
+        value_enum,
+        value_name = "ENGINE",
+        help = "Storage engine to use when creating a new database (existing databases are auto-detected)"
+    )]
+    db_engine: Option<DbEngineArg>,
 
     #[clap(
         long,
@@ -411,7 +434,8 @@ fn main() -> Result<(), eyre::Report> {
     let commit = build::short_commit();
     info!("mooRc {version}+{commit}");
 
-    // Valid argument scenarios require exactly 1 src.
+    // Valid argument scenarios require at most 1 src; omitting --src-* is allowed when opening
+    // an existing --db-path to export (--out-jsonl / --out-objdef-dir) or run tests.
     let src_count = usize::from(args.src_objdef_dir.is_some())
         + usize::from(args.src_textdump.is_some())
         + usize::from(args.src_jsonl.is_some());
@@ -420,8 +444,19 @@ fn main() -> Result<(), eyre::Report> {
         std::process::exit(1);
     }
     if src_count == 0 {
-        error!("Must specify one of --src-objdef-dir, --src-textdump, or --src-jsonl");
-        std::process::exit(1);
+        let Some(ref db_path) = args.db_path else {
+            error!(
+                "Must specify one of --src-objdef-dir, --src-textdump, or --src-jsonl (or --db-path with an existing database)"
+            );
+            std::process::exit(1);
+        };
+        if !db_path.exists() {
+            error!(
+                "Database path {} does not exist and no --src-* input was provided",
+                db_path.display()
+            );
+            std::process::exit(1);
+        }
     }
 
     if args.direct_convert {
@@ -450,12 +485,12 @@ fn main() -> Result<(), eyre::Report> {
         bail!("baseline preparation requires --include-baselines=true for objdef output");
     }
 
-    // Actual binary database is either in a specified path or tmpdir.
+    // Actual binary database is either at a specified path or inside a tmpdir.
     // Keep the TempDir alive for the entire scope if we're using a temp directory.
     let _temp_dir_guard;
-    let db_path = if let Some(ref path) = args.db_path {
+    let db_path: PathBuf = if let Some(ref path) = args.db_path {
         info!("Using specified database path: {}", path.display());
-        path.as_path()
+        path.clone()
     } else {
         _temp_dir_guard = match tempfile::tempdir() {
             Ok(dir) => dir,
@@ -464,29 +499,26 @@ fn main() -> Result<(), eyre::Report> {
                 std::process::exit(1);
             }
         };
-        info!(
-            "Using temporary database at {}",
-            _temp_dir_guard.path().display()
-        );
-        _temp_dir_guard.path()
+        let temp_db = _temp_dir_guard.path().join("world.db");
+        info!("Using temporary database at {}", temp_db.display());
+        temp_db
     };
 
-    let (database, _) = TxDB::try_open(Some(db_path), DatabaseConfig::default())
+    let mut db_config = DatabaseConfig::default();
+    if let Some(engine) = args.db_engine {
+        db_config.engine = Some(engine.into());
+    }
+    let (database, _) = TxDB::try_open(Some(&db_path), db_config)
         .map_err(|e| eyre::eyre!("Unable to open database at {}: {e}", db_path.display()))?;
-    let mut loader_interface = match database.loader_client() {
-        Ok(loader) => loader,
-        Err(e) => {
-            error!("Unable to open database at {}: {}", db_path.display(), e);
-            std::process::exit(1);
-        }
-    };
 
     let mut features = FeaturesConfig::default();
     if let Some(fa) = args.feature_args.as_ref() {
         fa.merge_config(&mut features)?;
     }
     features.normalize_deprecated_flags();
-    info!("Importing with features: {features:?}");
+    if src_count > 0 {
+        info!("Importing with features: {features:?}");
+    }
 
     // Create compile options from features, then apply legacy flag if set
     let make_compile_options = || {
@@ -496,106 +528,117 @@ fn main() -> Result<(), eyre::Report> {
     };
 
     // Compile phase.
-    if let Some(textdump) = args.src_textdump {
-        info!("Loading textdump from {:?}", textdump);
-        let start = std::time::Instant::now();
-        let version = semver::Version::parse(build::PKG_VERSION).expect("Invalid moor version");
-
-        let import_options = TextdumpImportOptions {
-            continue_on_compile_errors: args.continue_on_errors,
-        };
-
-        if let Err(e) = textdump_load(
-            loader_interface.as_mut(),
-            textdump.clone(),
-            version.clone(),
-            make_compile_options(),
-            import_options,
-        ) {
-            error!("Failed to load textdump: {e}");
-            std::process::exit(1);
-        }
-
-        info!("Loaded textdump in {:?}", start.elapsed());
-        loader_interface
-            .commit()
-            .expect("Failure to commit loaded database...");
-        info!("Committed. Total time: {:?}", start.elapsed());
-    } else if let Some(objdef_dir) = args.src_objdef_dir {
-        let start = std::time::Instant::now();
-        let mut od = ObjectDefinitionLoader::new(loader_interface.as_mut()).allow_native_verbs();
-
-        let options = moor_objdef::ObjDefLoaderOptions::default();
-        let compile_options = make_compile_options();
-        let prepared = ObjDefSet::read_directory_with_baseline(
-            &compile_options,
-            &objdef_dir,
-            args.git_upstream.as_deref(),
-            args.baseline_objdef_dir.as_deref(),
-        );
-        let commit = match prepared.and_then(|set| od.load_objdef_set(set, options)) {
-            Ok(results) => {
-                info!(
-                    "Imported {} objects w/ {} verbs, {} properties and {} property overrides",
-                    results.loaded_objects.len(),
-                    results.num_loaded_verbs,
-                    results.num_loaded_property_definitions,
-                    results.num_loaded_property_overrides
-                );
-
-                results.commit
-            }
+    if src_count > 0 {
+        let mut loader_interface = match database.loader_client() {
+            Ok(loader) => loader,
             Err(e) => {
-                if let Some((file_path, compile_error, verb_source)) = e.compile_error() {
-                    let source_to_use = if !verb_source.is_empty() {
-                        Some(verb_source)
-                    } else {
-                        None
-                    };
-                    emit_objdef_compile_error(file_path, compile_error, source_to_use);
-                    error!("Object load failed");
-                    return Err(e.into());
-                }
-                error!("Object load failure @ {}", e.source());
-                error!("{:#}", e);
-                return Err(e.into());
+                error!("Unable to open database at {}: {}", db_path.display(), e);
+                std::process::exit(1);
             }
         };
-        info!("Loaded objdef directory in {:?}", start.elapsed());
-        if commit {
+
+        if let Some(textdump) = args.src_textdump {
+            info!("Loading textdump from {:?}", textdump);
+            let start = std::time::Instant::now();
+            let version = semver::Version::parse(build::PKG_VERSION).expect("Invalid moor version");
+
+            let import_options = TextdumpImportOptions {
+                continue_on_compile_errors: args.continue_on_errors,
+            };
+
+            if let Err(e) = textdump_load(
+                loader_interface.as_mut(),
+                textdump.clone(),
+                version.clone(),
+                make_compile_options(),
+                import_options,
+            ) {
+                error!("Failed to load textdump: {e}");
+                std::process::exit(1);
+            }
+
+            info!("Loaded textdump in {:?}", start.elapsed());
             loader_interface
                 .commit()
                 .expect("Failure to commit loaded database...");
             info!("Committed. Total time: {:?}", start.elapsed());
-        } else {
-            info!("Object loader requested rollback (dry-run).")
+        } else if let Some(objdef_dir) = args.src_objdef_dir {
+            let start = std::time::Instant::now();
+            let mut od =
+                ObjectDefinitionLoader::new(loader_interface.as_mut()).allow_native_verbs();
+
+            let options = moor_objdef::ObjDefLoaderOptions::default();
+            let compile_options = make_compile_options();
+            let prepared = ObjDefSet::read_directory_with_baseline(
+                &compile_options,
+                &objdef_dir,
+                args.git_upstream.as_deref(),
+                args.baseline_objdef_dir.as_deref(),
+            );
+            let commit = match prepared.and_then(|set| od.load_objdef_set(set, options)) {
+                Ok(results) => {
+                    info!(
+                        "Imported {} objects w/ {} verbs, {} properties and {} property overrides",
+                        results.loaded_objects.len(),
+                        results.num_loaded_verbs,
+                        results.num_loaded_property_definitions,
+                        results.num_loaded_property_overrides
+                    );
+
+                    results.commit
+                }
+                Err(e) => {
+                    if let Some((file_path, compile_error, verb_source)) = e.compile_error() {
+                        let source_to_use = if !verb_source.is_empty() {
+                            Some(verb_source)
+                        } else {
+                            None
+                        };
+                        emit_objdef_compile_error(file_path, compile_error, source_to_use);
+                        error!("Object load failed");
+                        return Err(e.into());
+                    }
+                    error!("Object load failure @ {}", e.source());
+                    error!("{:#}", e);
+                    return Err(e.into());
+                }
+            };
+            info!("Loaded objdef directory in {:?}", start.elapsed());
+            if commit {
+                loader_interface
+                    .commit()
+                    .expect("Failure to commit loaded database...");
+                info!("Committed. Total time: {:?}", start.elapsed());
+            } else {
+                info!("Object loader requested rollback (dry-run).")
+            }
+        } else if let Some(jsonl_path) = args.src_jsonl {
+            let start = std::time::Instant::now();
+            let options = JsonlImportOptions {
+                on_unsupported: args.jsonl_on_unsupported.into(),
+                continue_on_compile_errors: args.continue_on_errors,
+                allow_native_verbs: true,
+                bool_type: features.bool_type,
+                anonymous_objects: features.anonymous_objects,
+                custom_errors: features.custom_errors,
+                compile_options: make_compile_options(),
+            };
+            let report = import_jsonl_path(loader_interface.as_mut(), &jsonl_path, &options)?;
+            info!(
+                "Loaded JSONL in {:?}: {} objects ({} anonymous), {} verbs, {} properties, {} overrides (substitutions: {:?})",
+                start.elapsed(),
+                report.objects,
+                report.anonymous_objects,
+                report.verbs,
+                report.properties,
+                report.overrides,
+                report.substitutions
+            );
+            loader_interface
+                .commit()
+                .expect("Failure to commit loaded database...");
+            info!("Committed. Total time: {:?}", start.elapsed());
         }
-    } else if let Some(jsonl_path) = args.src_jsonl {
-        let start = std::time::Instant::now();
-        let options = JsonlImportOptions {
-            on_unsupported: args.jsonl_on_unsupported.into(),
-            continue_on_compile_errors: args.continue_on_errors,
-            allow_native_verbs: true,
-            bool_type: features.bool_type,
-            anonymous_objects: features.anonymous_objects,
-            custom_errors: features.custom_errors,
-            compile_options: make_compile_options(),
-        };
-        let report = import_jsonl_path(loader_interface.as_mut(), &jsonl_path, &options)?;
-        info!(
-            "Loaded JSONL in {:?}: {} objects ({} anonymous), {} verbs, {} properties, {} overrides (substitutions: {:?})",
-            start.elapsed(),
-            report.objects,
-            report.anonymous_objects,
-            report.verbs,
-            report.properties,
-            report.overrides,
-            report.substitutions
-        );
-        loader_interface
-            .commit()
-            .expect("Failure to commit loaded database...");
-        info!("Committed. Total time: {:?}", start.elapsed());
     }
 
     info!(

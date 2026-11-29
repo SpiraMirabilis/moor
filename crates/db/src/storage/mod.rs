@@ -22,8 +22,10 @@
 pub(crate) mod contract_tests;
 #[cfg(feature = "engine-fjall")]
 pub(crate) mod fjall;
+#[cfg(feature = "engine-sqlite")]
+pub(crate) mod sqlite;
 
-use crate::{DatabaseOpenError, Error, StorageMaintenanceStats, TableConfig};
+use crate::{DatabaseConfig, DatabaseOpenError, Error, StorageMaintenanceStats, TableConfig};
 use byteview::ByteView;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -220,10 +222,10 @@ pub(crate) fn detect_engine(path: &Path) -> Result<Option<EngineKind>, DatabaseO
 /// Open the storage engine at `path`, auto-detecting existing databases and rejecting mismatches.
 pub(crate) fn open_engine(
     path: &Path,
-    configured: Option<EngineKind>,
+    config: &DatabaseConfig,
 ) -> Result<Arc<dyn StorageEngine>, DatabaseOpenError> {
     let detected = detect_engine(path)?;
-    let kind = match (detected, configured) {
+    let kind = match (detected, config.engine) {
         (Some(detected), Some(configured)) if detected != configured => {
             return Err(DatabaseOpenError::Open {
                 path: path.to_path_buf(),
@@ -254,10 +256,23 @@ pub(crate) fn open_engine(
                 })
             }
         }
-        EngineKind::Sqlite => Err(DatabaseOpenError::Open {
-            path: path.to_path_buf(),
-            detail: "sqlite storage engine is not yet implemented".to_string(),
-        }),
+        EngineKind::Sqlite => {
+            #[cfg(feature = "engine-sqlite")]
+            {
+                let engine =
+                    sqlite::SqliteEngine::open(path, config.sqlite.clone().unwrap_or_default())?;
+                Ok(Arc::new(engine))
+            }
+            #[cfg(not(feature = "engine-sqlite"))]
+            {
+                Err(DatabaseOpenError::Open {
+                    path: path.to_path_buf(),
+                    detail:
+                        "sqlite storage engine is disabled (compile with feature `engine-sqlite`)"
+                            .to_string(),
+                })
+            }
+        }
     }
 }
 
@@ -283,7 +298,11 @@ mod tests {
         assert_eq!(detect_engine(&fjall_dir).unwrap(), Some(EngineKind::Fjall));
 
         // Mismatch: existing Fjall dir with Sqlite config
-        let err = match open_engine(&fjall_dir, Some(EngineKind::Sqlite)) {
+        let sqlite_cfg = DatabaseConfig {
+            engine: Some(EngineKind::Sqlite),
+            ..Default::default()
+        };
+        let err = match open_engine(&fjall_dir, &sqlite_cfg) {
             Ok(_) => panic!("expected engine mismatch error"),
             Err(err) => err,
         };
@@ -299,7 +318,11 @@ mod tests {
         );
 
         // Mismatch: existing SQLite file with Fjall config
-        let err = match open_engine(&sqlite_file, Some(EngineKind::Fjall)) {
+        let fjall_cfg = DatabaseConfig {
+            engine: Some(EngineKind::Fjall),
+            ..Default::default()
+        };
+        let err = match open_engine(&sqlite_file, &fjall_cfg) {
             Ok(_) => panic!("expected engine mismatch error"),
             Err(err) => err,
         };

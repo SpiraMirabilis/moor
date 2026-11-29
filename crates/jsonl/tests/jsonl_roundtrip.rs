@@ -38,7 +38,11 @@ fn fixture_path(name: &str) -> PathBuf {
 
 fn open_temp_db() -> (TxDB, tempfile::TempDir) {
     let dir = tempdir().unwrap();
-    let (db, fresh) = TxDB::try_open(Some(dir.path()), DatabaseConfig::default()).unwrap();
+    let (db, fresh) = TxDB::try_open(
+        Some(&dir.path().join("world.db")),
+        DatabaseConfig::for_test(),
+    )
+    .unwrap();
     assert!(fresh);
     (db, dir)
 }

@@ -223,7 +223,9 @@ mod tests {
             .unwrap()
     }
     fn db() -> Arc<MoorDB> {
-        MoorDB::try_open(None, DatabaseConfig::default()).unwrap().0
+        MoorDB::try_open(None, DatabaseConfig::for_test())
+            .unwrap()
+            .0
     }
 
     #[test]
@@ -401,7 +403,8 @@ mod tests {
     fn clobber_lists_persist_as_replacements_including_after_clear() {
         for clear in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let db = MoorDB::try_open(Some(dir.path()), DatabaseConfig::default())
+            let path = dir.path().join("world.db");
+            let db = MoorDB::try_open(Some(&path), DatabaseConfig::for_test())
                 .unwrap()
                 .0;
             let (obj, uuid) = fixture(
@@ -427,7 +430,7 @@ mod tests {
             db.wait_for_persistence().unwrap();
             db.stop().unwrap();
             drop(db);
-            let reopened = MoorDB::try_open(Some(dir.path()), DatabaseConfig::default())
+            let reopened = MoorDB::try_open(Some(&path), DatabaseConfig::for_test())
                 .unwrap()
                 .0;
             assert_eq!(value(&reopened, obj, uuid), expected);

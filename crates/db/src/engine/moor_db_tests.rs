@@ -37,7 +37,9 @@ mod tests {
     }
 
     fn test_db() -> Arc<MoorDB> {
-        MoorDB::try_open(None, DatabaseConfig::default()).unwrap().0
+        MoorDB::try_open(None, DatabaseConfig::for_test())
+            .unwrap()
+            .0
     }
 
     #[test]

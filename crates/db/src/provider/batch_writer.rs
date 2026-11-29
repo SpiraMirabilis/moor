@@ -1170,7 +1170,8 @@ mod tests {
 
     fn test_engine() -> (tempfile::TempDir, Arc<dyn StorageEngine>) {
         let tempdir = tempfile::tempdir().unwrap();
-        let engine = open_engine(tempdir.path(), None).unwrap();
+        let path = tempdir.path().join("writer.db");
+        let engine = open_engine(&path, &crate::DatabaseConfig::for_test()).unwrap();
         (tempdir, engine)
     }
 

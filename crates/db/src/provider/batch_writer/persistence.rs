@@ -343,7 +343,8 @@ mod tests {
     #[test]
     fn storage_failure_preserves_metadata_and_success_completes_waiters() {
         let directory = tempfile::tempdir().unwrap();
-        let engine = open_engine(directory.path(), None).unwrap();
+        let path = directory.path().join("persist.db");
+        let engine = open_engine(&path, &crate::DatabaseConfig::for_test()).unwrap();
         let table = engine
             .open_table("values", &TableConfig::default())
             .unwrap();

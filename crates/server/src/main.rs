@@ -32,7 +32,7 @@ use moor_daemon::{
     VERSION_BANNER_MSG, ensure_enrollment_token, generate_keypair,
     load_or_generate_daemon_curve_keypair,
 };
-use moor_db::DatabaseConfig;
+use moor_db::{DatabaseConfig, EngineKind};
 use moor_kernel::config::{
     Config, FeaturesConfig, ImportExportConfig, ImportFormat, RuntimeConfig,
 };
@@ -71,6 +71,21 @@ impl From<Format> for ImportFormat {
             Format::Textdump => ImportFormat::Textdump,
             Format::Objdef => ImportFormat::Objdef,
             Format::Jsonl => ImportFormat::Jsonl,
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum DbEngineArg {
+    Fjall,
+    Sqlite,
+}
+
+impl From<DbEngineArg> for EngineKind {
+    fn from(value: DbEngineArg) -> Self {
+        match value {
+            DbEngineArg::Fjall => EngineKind::Fjall,
+            DbEngineArg::Sqlite => EngineKind::Sqlite,
         }
     }
 }
@@ -132,6 +147,14 @@ struct Args {
         default_value = "world.db"
     )]
     db: PathBuf,
+
+    #[arg(
+        long,
+        value_enum,
+        value_name = "engine",
+        help = "Storage engine to use for new databases (existing databases are auto-detected)"
+    )]
+    db_engine: Option<DbEngineArg>,
 
     #[arg(
         short,
@@ -654,6 +677,12 @@ async fn run() -> Result<(), Report> {
 }
 
 fn apply_cli_overrides(args: &Args, config: &mut CombinedConfig) {
+    if let Some(engine) = args.db_engine {
+        config
+            .database
+            .get_or_insert_with(DatabaseConfig::default)
+            .engine = Some(engine.into());
+    }
     if let Some(import) = args.import.as_ref() {
         config.import_export.input_path = Some(import.clone());
     }

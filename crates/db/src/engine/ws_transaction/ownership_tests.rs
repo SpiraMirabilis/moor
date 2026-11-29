@@ -30,7 +30,8 @@ fn success(result: CommitResult) {
 fn ownership_transfer_preserves_permissions_values_and_clear_state() {
     for warm in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let db = MoorDB::try_open(Some(dir.path()), DatabaseConfig::default())
+        let db_path = dir.path().join("world.db");
+        let db = MoorDB::try_open(Some(&db_path), DatabaseConfig::for_test())
             .unwrap()
             .0;
         let mut tx = db.start_transaction();
@@ -115,7 +116,7 @@ fn ownership_transfer_preserves_permissions_values_and_clear_state() {
         db.stop().unwrap();
         drop(db);
 
-        let db = MoorDB::try_open(Some(dir.path()), DatabaseConfig::default())
+        let db = MoorDB::try_open(Some(&db_path), DatabaseConfig::for_test())
             .unwrap()
             .0;
         let mut tx = db.start_transaction();
@@ -140,7 +141,9 @@ fn ownership_transfer_preserves_permissions_values_and_clear_state() {
 
 #[test]
 fn ownership_no_op_stays_lazy_and_new_properties_use_the_new_owner() {
-    let db = MoorDB::try_open(None, DatabaseConfig::default()).unwrap().0;
+    let db = MoorDB::try_open(None, DatabaseConfig::for_test())
+        .unwrap()
+        .0;
     let mut tx = db.start_transaction();
     let parent = create(&mut tx, NOTHING, NOTHING);
     let child = create(&mut tx, NOTHING, parent);
@@ -197,7 +200,9 @@ fn ownership_transfer_retries_if_its_property_scan_changes() {
     for change in [
         "add", "enable_c", "flags", "reparent", "delete", "override", "write", "recycle",
     ] {
-        let db = MoorDB::try_open(None, DatabaseConfig::default()).unwrap().0;
+        let db = MoorDB::try_open(None, DatabaseConfig::for_test())
+            .unwrap()
+            .0;
         let mut tx = db.start_transaction();
         let parent = create(&mut tx, NOTHING, NOTHING);
         let child = create(&mut tx, NOTHING, parent);
@@ -275,7 +280,9 @@ fn ownership_transfer_retries_if_its_property_scan_changes() {
 #[test]
 fn ownership_transfer_conflicts_with_a_first_local_write_in_either_order() {
     for transfer_first in [false, true] {
-        let db = MoorDB::try_open(None, DatabaseConfig::default()).unwrap().0;
+        let db = MoorDB::try_open(None, DatabaseConfig::for_test())
+            .unwrap()
+            .0;
         let mut tx = db.start_transaction();
         let parent = create(&mut tx, NOTHING, NOTHING);
         let child = create(&mut tx, NOTHING, parent);
