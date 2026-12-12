@@ -29,8 +29,9 @@ use crate::{
 use crate::{
     engine::relation_defs::define_relations,
     provider::{
-        batch_writer::BatchWriter, format, kv_provider::KvProvider,
-        kv_snapshot_loader::KvSnapshotLoader, property_value_provider::PropertyValueProvider,
+        batch_writer::BatchWriter, format, in_memory_snapshot_loader::InMemorySnapshotLoader,
+        kv_provider::KvProvider, kv_snapshot_loader::KvSnapshotLoader,
+        property_value_provider::PropertyValueProvider,
         property_value_store::PROPERTY_VALUE_CHAIN_LIMITS,
     },
     storage::{self, StorageEngine, TableId},
@@ -362,7 +363,16 @@ impl MoorDB {
 
     /// Create a snapshot-based SnapshotInterface for consistent read-only access
     pub fn create_snapshot(&self) -> Result<Box<dyn SnapshotInterface>, crate::tx::Error> {
-        let published_version = self.snapshot_planes.load_root().commit_version;
+        let root = self.snapshot_planes.load_root();
+        if root.object_propvalues.is_provider_fully_loaded()
+            && root.object_verbs.is_provider_fully_loaded()
+        {
+            let max_object = self.sequences.load(SEQUENCE_MAX_OBJECT);
+            return Ok(Box::new(InMemorySnapshotLoader::new(root, max_object)));
+        }
+
+        // Paged roots can omit committed rows. Export from a consistent storage snapshot.
+        let published_version = root.commit_version;
         let snapshot = self
             .batch_writer
             .snapshot(published_version, std::time::Duration::from_secs(10))
@@ -1774,6 +1784,12 @@ mod tests {
                 assert!(!root.object_verbs.is_provider_fully_loaded());
                 assert_eq!(root.committed_ts, Timestamp(commit_ts));
             }
+            let snapshot = reopened.create_snapshot().unwrap();
+            assert_eq!(
+                snapshot.get_property_value(&object, prop_uuid).unwrap().0,
+                Some(v_str("hello"))
+            );
+            drop(snapshot);
             let tx = reopened.start_transaction();
             assert_eq!(
                 tx.retrieve_property(&object, prop_uuid).unwrap().0,
@@ -1902,5 +1918,105 @@ mod tests {
             assert!(property_value_records(&reopened3).is_empty());
             reopened3.stop().unwrap();
         }
+    }
+    #[test]
+    fn in_memory_snapshot_isolates_concurrent_writes_and_exports_cleanly() {
+        let db = MoorDB::try_open(None, DatabaseConfig::default()).unwrap().0;
+        let meta_key = Symbol::mk("import_export_id");
+
+        let mut tx = db.start_transaction();
+        let parent = tx
+            .create_object(
+                ObjectKind::NextObjid,
+                ObjAttrs::new(NOTHING, NOTHING, NOTHING, BitEnum::new(), "parent"),
+            )
+            .unwrap();
+        let child = tx
+            .create_object(
+                ObjectKind::NextObjid,
+                ObjAttrs::new(NOTHING, parent, NOTHING, BitEnum::new(), "child"),
+            )
+            .unwrap();
+        let prop_uuid = tx
+            .define_property(
+                &parent,
+                &parent,
+                Symbol::mk("payload"),
+                &parent,
+                BitEnum::new(),
+                Some(v_int(1)),
+            )
+            .unwrap();
+        tx.set_property(&child, prop_uuid, v_int(2)).unwrap();
+        tx.set_last_move_at(&child, parent, 123).unwrap();
+        let last_move = tx.get_last_move(&child).unwrap();
+        tx.set_max_object(100);
+        tx.set_object_metadata(&parent, meta_key, v_int(100))
+            .unwrap();
+        assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
+
+        let snapshot = db.create_snapshot().unwrap();
+
+        // Mutate live state and run Fjall compaction while the snapshot is held.
+        let mut tx = db.start_transaction();
+        tx.set_object_name(&parent, "parent-mutated".to_string())
+            .unwrap();
+        tx.set_property(&parent, prop_uuid, v_int(10)).unwrap();
+        tx.set_property(&child, prop_uuid, v_int(20)).unwrap();
+        tx.set_max_object(101);
+        tx.clear_object_metadata(&parent, meta_key).unwrap();
+        assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
+        db.wait_for_persistence().unwrap();
+
+        let compact = db
+            .compact_relations(&[DatabaseRelation::ObjectPropvalues])
+            .unwrap();
+        assert_eq!(compact.len(), 1);
+        assert_eq!(compact[0].error, None);
+
+        // Held snapshot must still observe the pre-mutation state and export both objects.
+        assert_eq!(
+            snapshot.get_object(&parent).unwrap().name().as_deref(),
+            Some("parent")
+        );
+        assert_eq!(
+            snapshot.get_property_value(&parent, prop_uuid).unwrap().0,
+            Some(v_int(1))
+        );
+        assert_eq!(
+            snapshot.get_property_value(&child, prop_uuid).unwrap().0,
+            Some(v_int(2))
+        );
+        let mut export = snapshot.begin_export(&[meta_key]).unwrap();
+        assert_eq!(export.object_count(), 2);
+        let mut exported = Vec::new();
+        while let Some(obj) = export.next_object().unwrap() {
+            exported.push(obj);
+        }
+        let exp_parent = exported.iter().find(|o| o.oid == parent).unwrap();
+        assert_eq!(exp_parent.name, "parent");
+        assert_eq!(exp_parent.metadata, vec![(meta_key, v_int(100))]);
+        assert_eq!(
+            exp_parent
+                .properties
+                .iter()
+                .find(|p| p.definition.uuid() == prop_uuid)
+                .unwrap()
+                .value,
+            Some(v_int(1))
+        );
+        let exp_child = exported.iter().find(|o| o.oid == child).unwrap();
+        assert_eq!(exp_child.name, "child");
+        assert_eq!(exp_child.last_move, Some(last_move));
+        assert_eq!(snapshot.max_object().unwrap(), Obj::mk_id(100));
+        assert_eq!(
+            exp_child
+                .properties
+                .iter()
+                .find(|p| p.definition.uuid() == prop_uuid)
+                .unwrap()
+                .value,
+            Some(v_int(2))
+        );
     }
 }

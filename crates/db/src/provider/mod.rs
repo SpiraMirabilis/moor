@@ -15,6 +15,7 @@ use crate::{Error, RelationIndex, Timestamp, WorkingSet};
 
 pub mod batch_writer;
 pub(crate) mod format;
+pub(crate) mod in_memory_snapshot_loader;
 pub(crate) mod kv_provider;
 pub(crate) mod kv_snapshot_loader;
 pub(crate) mod property_value_provider;
